@@ -20,6 +20,30 @@ class RequestTest extends TestCase
         $this->temporaryFiles = [];
     }
 
+    public function testRawBodyIsLoadedOnlyOnFirstAccess(): void
+    {
+        $source = new FakeSwooleRequest();
+        $source->fd = 1;
+        $request = new Request($source);
+        $this->assertSame(0, $source->bodyReads);
+        $body = $request->getBody();
+        $this->assertSame('payload', (string) $body);
+        $this->assertSame($body, $request->getBody());
+        unset($request);
+        $this->assertSame(1, $source->bodyReads);
+    }
+
+    public function testDestroyingUnreadRequestSkipsRawBody(): void
+    {
+        $source = new FakeSwooleRequest();
+        $source->fd = 1;
+        $request = new Request($source);
+        $request->getParsedBody();
+        $request->getUploadedFiles();
+        unset($request);
+        $this->assertSame(0, $source->bodyReads);
+    }
+
     public function testHeadersFromSwooleRequestAreNormalizedToLowercase(): void
     {
         $swooleRequest = new FakeSwooleRequest();
@@ -216,6 +240,8 @@ class RequestTest extends TestCase
 
 class FakeSwooleRequest extends \Swoole\Http\Request
 {
+    public int $bodyReads = 0;
+
     public function __construct()
     {
         $this->fd = 0;
@@ -229,6 +255,7 @@ class FakeSwooleRequest extends \Swoole\Http\Request
 
     public function rawContent(): string|false
     {
-        return '';
+        ++$this->bodyReads;
+        return 'payload';
     }
 }
