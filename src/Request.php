@@ -24,18 +24,17 @@ class Request extends ServerRequest
             $this->request = $request;
             $this->initHeaders();
             $protocol = str_replace('HTTP/', '', $request->server['server_protocol']) ;
-            //为单元测试准备
-            if($request->fd){
-                $body = new Stream($request->rawContent());
-            }else{
-                $body = new Stream('');
-            }
             $uri = $this->initUri();
             $files = $this->initFiles();
             $method = $request->server['request_method'];
-            parent::__construct($method, $uri, null, $body, $protocol, $request->server);
+            parent::__construct($method, $uri, null, null, $protocol, $request->server);
             $this->withCookieParams($this->initCookie())->withQueryParams($this->initGet())->withParsedBody($this->initPost())->withUploadedFiles($files);
         }
+    }
+
+    protected function createBody()
+    {
+        return new Stream(!empty($this->request->fd) ? $this->request->rawContent() : '');
     }
 
     function getRequestParam(...$key)
@@ -158,7 +157,7 @@ class Request extends ServerRequest
 
     public function __destruct()
     {
-        $this->getBody()->close();
+        $this->closeBody();
     }
 
 }

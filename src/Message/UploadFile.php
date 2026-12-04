@@ -24,7 +24,6 @@ class UploadFile implements UploadedFileInterface
     function __construct( $tempName,$size, $errorStatus, $clientFilename = null, $clientMediaType = null)
     {
         $this->tempName = $tempName;
-        $this->stream = new Stream(fopen($tempName,"r+"));
         $this->error = $errorStatus;
         $this->size = $size;
         $this->clientFileName = $clientFilename;
@@ -38,6 +37,13 @@ class UploadFile implements UploadedFileInterface
 
     public function getStream()
     {
+        if ($this->stream === null) {
+            $resource = fopen($this->tempName, 'rb');
+            if ($resource === false) {
+                throw new FileException('Unable to open uploaded file stream');
+            }
+            $this->stream = new Stream($resource);
+        }
         return $this->stream;
     }
 
@@ -47,7 +53,7 @@ class UploadFile implements UploadedFileInterface
             throw new FileException('Please provide a valid path');
         }
 
-        if ($this->size <= 0) {
+        if ($this->size < 0) {
             throw new FileException('Unable to retrieve stream');
         }
 
@@ -56,13 +62,32 @@ class UploadFile implements UploadedFileInterface
             throw new FileException(sprintf('Directory "%s" was not created', $dir));
         }
 
-        $movedSize = file_put_contents($targetPath,$this->stream);
-        if (!$movedSize) {
-            throw new FileException(sprintf('Uploaded file could not be move to %s', $dir));
+        $stream = $this->getStream();
+        $stream->rewind();
+        if (file_exists($targetPath) && realpath($this->tempName) === realpath($targetPath)) {
+            return;
         }
-
-        if ($movedSize !== $this->size) {
-            throw new FileException(sprintf('File upload specified directory(%s) interrupted', $dir));
+        $target = fopen($targetPath, 'wb');
+        if ($target === false) {
+            throw new FileException(sprintf('Unable to open target file %s', $targetPath));
+        }
+        try {
+            $copied = 0;
+            while (!$stream->eof()) {
+                $chunk = $stream->read(65536);
+                if ($chunk === '') {
+                    break;
+                }
+                if (fwrite($target, $chunk) !== strlen($chunk)) {
+                    throw new FileException(sprintf('Unable to write target file %s', $targetPath));
+                }
+                $copied += strlen($chunk);
+            }
+            if ($copied !== $this->size) {
+                throw new FileException(sprintf('Upload to %s interrupted', $targetPath));
+            }
+        } finally {
+            fclose($target);
         }
     }
 

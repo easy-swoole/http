@@ -108,10 +108,22 @@ class Message implements MessageInterface
 
     public function getBody()
     {
-        if($this->body == null){
-            $this->body = new Stream('');
+        if($this->body === null){
+            $this->body = $this->createBody();
         }
         return $this->body;
+    }
+
+    protected function createBody()
+    {
+        return new Stream('');
+    }
+
+    protected function closeBody()
+    {
+        if ($this->body !== null) {
+            $this->body->close();
+        }
     }
 
     public function withBody(StreamInterface $body)
