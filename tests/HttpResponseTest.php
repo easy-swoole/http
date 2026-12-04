@@ -69,6 +69,23 @@ class HttpResponseTest extends TestCase
         $this->assertSame(0, $swooleResponse->endCalls);
     }
 
+    public function testChunkHeadersAreAppliedOnceBeforeFirstWrite(): void
+    {
+        $swooleResponse = new FakeSwooleResponse();
+        $response = new Response($swooleResponse);
+        $response->setIsChunk(true);
+        $response->withStatus(201)->withHeader('X-Test', 'yes');
+        $response->setCookie('session', 'abc');
+        $response->write('one');
+        $response->write('two');
+        $response->__response();
+
+        $this->assertSame(['status', 'header', 'header', 'cookie', 'write', 'write', 'end'], $swooleResponse->calls);
+        $this->assertSame(201, $swooleResponse->statusCode);
+        $this->assertContains(['X-Test', 'yes'], $swooleResponse->headers);
+        $this->assertSame('session', $swooleResponse->cookies[0][0]);
+    }
+
     public function testRedirectSetsStatusAndLocation(): void
     {
         $response = new Response();
@@ -88,6 +105,7 @@ class FakeSwooleResponse extends \Swoole\Http\Response
     public array $writtenContents = [];
     public array $sentFiles = [];
     public int $endCalls = 0;
+    public array $calls = [];
 
     public function __construct()
     {
@@ -96,12 +114,14 @@ class FakeSwooleResponse extends \Swoole\Http\Response
     public function status(int $http_code, string $reason = ''): bool
     {
         $this->statusCode = $http_code;
+        $this->calls[] = 'status';
         return true;
     }
 
     public function header(string $key, array|string $value, bool $format = true): bool
     {
         $this->headers[] = [$key, $value];
+        $this->calls[] = 'header';
         return true;
     }
 
@@ -118,12 +138,14 @@ class FakeSwooleResponse extends \Swoole\Http\Response
         bool $partitioned = false
     ): bool {
         $this->cookies[] = func_get_args();
+        $this->calls[] = 'cookie';
         return true;
     }
 
     public function end(?string $content = null): bool
     {
         $this->endCalls++;
+        $this->calls[] = 'end';
         $this->endedContents[] = $content;
         return true;
     }
@@ -131,6 +153,7 @@ class FakeSwooleResponse extends \Swoole\Http\Response
     public function write(string $content): bool
     {
         $this->writtenContents[] = $content;
+        $this->calls[] = 'write';
         return true;
     }
 

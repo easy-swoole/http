@@ -23,6 +23,7 @@ class Response extends MessageResponse
     private $sendFile = null;
     private $isEndResponse = self::STATUS_NOT_END;//1 逻辑end  2真实end 3分离响应
     private $isChunk = false;
+    private bool $headersApplied = false;
 
     final public function __construct(SwooleResponse|null $response = null)
     {
@@ -35,24 +36,29 @@ class Response extends MessageResponse
         $this->isEndResponse = self::STATUS_LOGICAL_END;
     }
 
+    private function applyHeaders(): void
+    {
+        if ($this->headersApplied) {
+            return;
+        }
+        $this->response->status($this->getStatusCode());
+        foreach ($this->getHeaders() as $name => $values) {
+            foreach ($values as $value) {
+                $this->response->header($name, $value);
+            }
+        }
+        foreach ($this->getCookies() as $cookie) {
+            $this->response->cookie(...$cookie);
+        }
+        $this->headersApplied = true;
+    }
+
     function __response():bool
     {
         $ret = false;
         if($this->isEndResponse < self::STATUS_REAL_END){
             $this->isEndResponse = self::STATUS_REAL_END;
-            //结束处理
-            $status = $this->getStatusCode();
-            $this->response->status($status);
-            $headers = $this->getHeaders();
-            foreach ($headers as $header => $val){
-                foreach ($val as $sub){
-                    $this->response->header($header,$sub);
-                }
-            }
-            $cookies = $this->getCookies();
-            foreach ($cookies as $cookie){
-                $this->response->cookie(...$cookie);
-            }
+            $this->applyHeaders();
             $write = $this->getBody()->__toString();
             if($write !== '' && $this->isChunk){
                 $this->response->write($write);
@@ -79,6 +85,7 @@ class Response extends MessageResponse
     function write(string $str){
         if(!$this->isEndResponse()){
             if ($this->isChunk){
+                $this->applyHeaders();
                 $this->getSwooleResponse()->write($str);
             }else{
                 $this->getBody()->write($str);
