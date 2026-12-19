@@ -29,16 +29,69 @@ class DispatcherTest extends TestCase
 
     public function testStringRouteCanForwardToController(): void
     {
-        $response = $this->dispatch('/forward');
+        $request = $this->request('/forward');
+        $response = new Response();
+        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($request, $response);
 
+        $this->assertSame(0, $request->__getForwardCount());
         $this->assertSame('hello', (string) $response->getBody());
     }
 
     public function testControllerCanForwardToAnotherAction(): void
     {
-        $response = $this->dispatch('/index/forward');
+        $request = $this->request('/index/forward');
+        $response = new Response();
+        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($request, $response);
 
+        $this->assertSame(1, $request->__getForwardCount());
         $this->assertSame('hello', (string) $response->getBody());
+    }
+
+    public function testNormalizedSelfForwardDoesNotRedispatch(): void
+    {
+        $request = $this->request('/index/forwardToSelf');
+        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($request, new Response());
+        $this->assertSame(0, $request->__getForwardCount());
+    }
+
+    public function testForwardLimitIsPerRequestAndCheckedBeforeChangingPath(): void
+    {
+        $errors = [];
+        $dispatcher = new Dispatcher(self::CONTROLLER_NAMESPACE);
+        $dispatcher->setHttpExceptionHandler(function (\Throwable $error) use (&$errors) {
+            $errors[] = $error->getMessage();
+        });
+        $request = $this->request('/index/loopA');
+        $dispatcher->dispatch($request, new Response());
+        $this->assertSame(['Maximum forward count exceeded (10)'], $errors);
+        $this->assertSame(10, $request->__getForwardCount());
+        $this->assertSame('/index/loopA', $request->getUri()->getPath());
+
+        $next = $this->request('/index/loopA');
+        $next->withQueryParams(['stop' => 10]);
+        $response = new Response();
+        $this->assertSame(0, $next->__getForwardCount());
+        $dispatcher->dispatch($next, $response);
+        $this->assertSame('done', (string) $response->getBody());
+        $this->assertSame(10, $next->__getForwardCount());
+        $this->assertCount(1, $errors);
+    }
+
+    public function testRethrownForwardLimitIsHandledOnlyOnce(): void
+    {
+        $dispatcher = new Dispatcher(self::CONTROLLER_NAMESPACE);
+        $calls = 0;
+        $dispatcher->setHttpExceptionHandler(function (\Throwable $error) use (&$calls) {
+            ++$calls;
+            throw $error;
+        });
+        try {
+            $dispatcher->dispatch($this->request('/index/loopA'), new Response());
+            $this->fail('Expected the forward limit exception');
+        } catch (\EasySwoole\Http\Exception\Exception $error) {
+            $this->assertSame('Maximum forward count exceeded (10)', $error->getMessage());
+            $this->assertSame(1, $calls);
+        }
     }
 
     public function testMissingActionReturnsNotFoundResponse(): void

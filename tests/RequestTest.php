@@ -20,6 +20,21 @@ class RequestTest extends TestCase
         $this->temporaryFiles = [];
     }
 
+    public function testRawBodyFailureIsReportedOnAccess(): void
+    {
+        $source = new class extends FakeSwooleRequest {
+            public function rawContent(): string|false
+            {
+                return false;
+            }
+        };
+        $source->fd = 1;
+        $request = new Request($source);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Unable to read the Swoole request body');
+        $request->getBody();
+    }
+
     public function testRawBodyIsLoadedOnlyOnFirstAccess(): void
     {
         $source = new FakeSwooleRequest();
@@ -87,6 +102,13 @@ class RequestTest extends TestCase
             ['[2001:db8::1]', '[2001:db8::1]', null],
             ['Example.com:8080', 'example.com', '8080'],
             ['example.com', 'example.com', null],
+            ['example.com:', 'example.com', null],
+            ['example.com:65535', 'example.com', '65535'],
+            ['example.com:65536', 'example.com', null],
+            ['[::1]:abc', '[::1]', null],
+            ['[::1]:', '[::1]', null],
+            ['::1', '::1', null],
+            ['', '127.0.0.1', 80],
         ] as [$header, $host, $port]) {
             $source->header = ['Host' => $header];
             $uri = (new Request($source))->getUri();
@@ -109,6 +131,29 @@ class RequestTest extends TestCase
         $this->assertSame([], $request->getHeaders());
         $this->assertSame([], $request->getHeader('missing'));
         $this->assertSame('', $request->getHeaderLine('missing'));
+    }
+
+    public function testObjectParametersPreserveNullPrecedenceAndOriginalBody(): void
+    {
+        $body = (object) ['value' => 1, 'same' => null];
+        $request = new Request();
+        $request->withParsedBody($body)->withQueryParams(['same' => 2, 'q' => 3]);
+        $this->assertSame(['value' => 1, 'same' => null, 'q' => 3], $request->getRequestParam());
+        $this->assertSame(['same' => null, 'q' => 3], $request->getRequestParam('same', 'q'));
+        $this->assertSame(1, $request->getRequestParam('value'));
+        $this->assertSame($body, $request->getParsedBody());
+    }
+
+    public function testUploadMetadataKeepsUnknownSizeDistinctFromZero(): void
+    {
+        $source = new FakeSwooleRequest();
+        $file = $this->uploadFixture('data', 'example.txt', 'text/plain');
+        foreach ([[null, null], ['4', 4], [0, 0]] as [$input, $expected]) {
+            $file['size'] = $input;
+            $source->files = ['file' => $file];
+            $request = new Request($source);
+            $this->assertSame($expected, $request->getUploadedFile('file')->getSize());
+        }
     }
 
     public function testRequestParametersPreferParsedBodyOverQuery(): void

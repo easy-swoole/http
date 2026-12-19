@@ -116,6 +116,11 @@ class Message implements MessageInterface
         return new Stream('');
     }
 
+    protected function getInitializedBody(): ?StreamInterface
+    {
+        return $this->body;
+    }
+
     protected function closeBody(): void
     {
         $this->body?->close();

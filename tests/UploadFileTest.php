@@ -3,12 +3,80 @@
 namespace EasySwoole\Http\Tests;
 
 use EasySwoole\Http\Exception\FileException;
+use EasySwoole\Http\Message\Stream;
 use EasySwoole\Http\Message\UploadFile;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class UploadFileTest extends TestCase
 {
+    public function testUnknownAndDecimalSizesSupportRepeatedCopies(): void
+    {
+        $source = tempnam(sys_get_temp_dir(), 'upload-source-');
+        $target = $source . '-target';
+        file_put_contents($source, 'data');
+        try {
+            foreach ([null, '4', '004'] as $size) {
+                $upload = new UploadFile($source, $size, '0');
+                $upload->moveTo($target);
+                $upload->moveTo($target);
+                $this->assertSame('data', file_get_contents($target));
+                $this->assertSame('data', (string) $upload->getStream());
+                $this->assertSame($size, $upload->getSize());
+            }
+        } finally {
+            unlink($source);
+            if (is_file($target)) {
+                unlink($target);
+            }
+        }
+    }
+
+    public function testInvalidSizeRejectedBeforeSourceIsOpened(): void
+    {
+        foreach (['', '1.0', '-1', '4abc', PHP_INT_MAX . '0', false] as $size) {
+            try {
+                (new UploadFile('missing', $size, 0))->moveTo('unused');
+                $this->fail('Invalid upload size accepted');
+            } catch (FileException $error) {
+                $this->assertSame('Unable to retrieve stream', $error->getMessage());
+            }
+        }
+    }
+
+    public function testSourceChangesAfterPreflightPreserveOriginalAndRemoveTemporary(): void
+    {
+        $dir = sys_get_temp_dir() . '/upload-' . bin2hex(random_bytes(8));
+        mkdir($dir);
+        $target = $dir . '/target';
+        file_put_contents($target, 'original');
+        try {
+            foreach (['ab', 'abcd'] as $data) {
+                $upload = new class($data, 3, 0) extends UploadFile {
+                    public function getStream(): Stream
+                    {
+                        return new class($this->getTempName()) extends Stream {
+                            public function getSize(): ?int
+                            {
+                                return 3;
+                            }
+                        };
+                    }
+                };
+                try {
+                    $upload->moveTo($target);
+                    $this->fail('Changed source accepted');
+                } catch (FileException $error) {
+                    $this->assertSame('original', file_get_contents($target));
+                    $this->assertSame([], glob($dir . '/.upload-*'));
+                }
+            }
+        } finally {
+            unlink($target);
+            rmdir($dir);
+        }
+    }
+
     public function testPartialUploadCannotOverwriteAnExistingFile(): void
     {
         $source = tempnam(sys_get_temp_dir(), 'upload-source-');
@@ -52,6 +120,7 @@ class UploadFileTest extends TestCase
             $this->expectException(FileException::class);
             $upload->moveTo($target);
         } finally {
+            $this->assertSame(0, $upload->getStream()->tell());
             $files = array_values(array_diff(scandir($dir), ['.', '..']));
             $contents = is_file($target) ? file_get_contents($target) : null;
             foreach ($files as $file) {

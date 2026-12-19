@@ -21,6 +21,8 @@ use FastRoute\RouteCollector;
 
 class Dispatcher
 {
+    private const MAX_FORWARD_COUNT = 10;
+
     private bool|null|GroupCountBased $router = null;
     /**
      * @var AbstractRouter|null
@@ -210,14 +212,23 @@ class Dispatcher
             if($controllerObject instanceof Controller){
                 try{
                     $forward = $controllerObject->__hook();
-                    if(is_string($forward) && (strlen($forward) > 0) && ($forward != $path)){
-                        $forward = UrlParser::pathInfo($forward);
-                        $request->getUri()->withPath($forward);
-                        $this->dispatch($request,$response);
+                    if (!is_string($forward) || $forward === '' || $forward === $path) {
+                        return;
                     }
+                    $forward = UrlParser::pathInfo($forward);
+                    if (ltrim($forward, '/') === $pathInfo) {
+                        return;
+                    }
+                    if ($request->__getForwardCount() >= self::MAX_FORWARD_COUNT) {
+                        throw new Exception('Maximum forward count exceeded (' . self::MAX_FORWARD_COUNT . ')');
+                    }
+                    $request->__forward($forward);
                 }catch (\Throwable $throwable){
                     $this->onException($throwable,$request,$response);
+                    return;
                 }
+                // Each dispatch handles its own controller errors, including forward limits.
+                $this->dispatch($request, $response);
             }else{
                 $throwable = new Exception('no controller object '.$finalClass);
                 $this->onException($throwable,$request,$response);

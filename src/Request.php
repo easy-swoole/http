@@ -17,6 +17,7 @@ use EasySwoole\Http\Message\Uri;
 class Request extends ServerRequest
 {
     private \Swoole\Http\Request|null $request = null;
+    private int $__forward_count = 0;
 
     function __construct(\Swoole\Http\Request|null $request = null)
     {
@@ -34,12 +35,19 @@ class Request extends ServerRequest
 
     protected function createBody(): Stream
     {
-        return new Stream($this->request?->fd ? $this->request->rawContent() : '');
+        $content = $this->request?->fd ? $this->request->rawContent() : '';
+        if ($content === false) {
+            throw new \InvalidArgumentException('Unable to read the Swoole request body');
+        }
+        return new Stream($content);
     }
 
     function getRequestParam(...$key)
     {
         $post = $this->getParsedBody() ?? [];
+        if (is_object($post)) {
+            $post = get_object_vars($post);
+        }
         $get = $this->getQueryParams();
         if (!$key) {
             return $post + $get;
@@ -63,6 +71,19 @@ class Request extends ServerRequest
         return $this->request;
     }
 
+    /** @internal */
+    public function __getForwardCount(): int
+    {
+        return $this->__forward_count;
+    }
+
+    /** @internal */
+    public function __forward(string $path): void
+    {
+        $this->getUri()->withPath($path);
+        ++$this->__forward_count;
+    }
+
     private function initUri()
     {
         $uri = new Uri();
@@ -72,19 +93,37 @@ class Request extends ServerRequest
         $uri->withQuery($query);
         //host与port以header为准，防止经过proxy
         $host = $this->getHeader('host')[0] ?? null;
-        if ($host !== null) {
-            // IPv6 地址中的冒号不分隔端口，例如 [::1]:8080。
-            $bracket = strrpos($host, ']');
-            $separator = strpos($host, ':', $bracket === false ? 0 : $bracket + 1);
-            $realHost = $separator === false ? $host : substr($host, 0, $separator);
-            $port = $separator === false ? null : substr($host, $separator + 1);
-        } else {
+        if ($host === null || $host === '') {
             $realHost = '127.0.0.1';
-            $port = $this->request->server['server_port'];
+            $port = $this->request->server['server_port'] ?? null;
+        } else {
+            [$realHost, $port] = $this->parseHost($host);
         }
         $uri->withHost($realHost);
         $uri->withPort($port);
         return $uri;
+    }
+
+    private function parseHost(string $host): array
+    {
+        // Look for a port only after a bracketed IPv6 literal.
+        if ($host[0] === '[') {
+            $end = strpos($host, ']');
+            if ($end === false || ($host[$end + 1] ?? '') !== ':') {
+                return [$host, null];
+            }
+            $separator = $end + 1;
+        } else {
+            $separator = strpos($host, ':');
+            if ($separator === false || $separator !== strrpos($host, ':')) {
+                return [$host, null];
+            }
+        }
+        $port = substr($host, $separator + 1);
+        if (!preg_match('/^[0-9]+$/D', $port) || (int) $port > 65535) {
+            $port = null;
+        }
+        return [substr($host, 0, $separator), $port];
     }
 
     private function initHeaders(): void
@@ -130,9 +169,13 @@ class Request extends ServerRequest
         if(empty($file['tmp_name'])){
             return null;
         }
+        $size = $file['size'] ?? null;
+        if (is_string($size) && (string) (int) $size === $size) {
+            $size = (int) $size;
+        }
         return new UploadFile(
             $file['tmp_name'],
-            (int) $file['size'],
+            $size,
             (int) $file['error'],
             $file['name'],
             $file['type']

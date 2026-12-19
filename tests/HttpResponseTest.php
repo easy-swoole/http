@@ -57,8 +57,9 @@ class HttpResponseTest extends TestCase
             if ($operation === 'sendfile') {
                 $response->sendFile('/tmp/download.txt');
             } elseif ($operation === 'write') {
-                $response->write('buffered');
                 $response->setIsChunk(true);
+                $this->assertFalse($response->write('chunk'));
+                $this->assertFalse($response->write('retry'));
             }
             $this->assertFalse($response->__response(), $operation);
             $this->assertSame(Response::STATUS_REAL_END, $response->isEndResponse());
@@ -84,6 +85,157 @@ class HttpResponseTest extends TestCase
         $this->assertSame(401, $native->statusCode);
         $this->assertContains(['Content-type', 'application/json;charset=utf-8'], $native->headers);
         $this->assertSame(['status', 'header', 'header', 'write'], $native->calls);
+    }
+
+    private function assertOutputConflict(callable $attempt): void
+    {
+        try {
+            $attempt();
+            $this->fail('Expected an output mode conflict');
+        } catch (\LogicException $exception) {
+            $this->assertSame(\LogicException::class, $exception::class);
+        }
+    }
+
+    public function testBufferedModeRejectsOtherModesAndKeepsBufferedData(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->write('A');
+        $this->assertOutputConflict(fn() => $response->setIsChunk(true));
+        $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
+        $response->write('B');
+        $this->assertSame([], $native->calls);
+        $this->assertTrue($response->__response());
+        $this->assertSame(['AB'], $native->endedContents);
+    }
+
+    public function testFileModeRejectsOtherOutputAndKeepsOriginalFile(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->sendFile('first');
+        $response->sendFile('first');
+        $this->assertOutputConflict(fn() => $response->sendFile('second'));
+        $this->assertOutputConflict(fn() => $response->setIsChunk(true));
+        $this->assertOutputConflict(fn() => $response->write('ignored'));
+        $this->assertOutputConflict(fn() => $response->redirect('/late'));
+        $this->assertOutputConflict(fn() => $response->withBody(new Stream('data')));
+        $this->assertTrue($response->__response());
+        $this->assertSame(['first'], $native->sentFiles);
+    }
+
+    public function testEmptyFilePathIsInvalid(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        (new Response())->sendFile('');
+    }
+
+    public function testEndedResponseCannotSelectOutput(): void
+    {
+        $response = new Response(new FakeSwooleResponse());
+        $response->end();
+        $this->assertOutputConflict(fn() => $response->sendFile('file'));
+        $this->assertOutputConflict(fn() => $response->setIsChunk(true));
+        $this->assertTrue($response->__response());
+    }
+
+    public function testChunkModeIsPermanentButEmptyWritesDoNotCommitHeaders(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->getBody();
+        $response->write('');
+        $response->setIsChunk(true);
+        $response->setIsChunk(true);
+        $this->assertOutputConflict(fn() => $response->setIsChunk(false));
+        $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
+        $this->assertTrue($response->write(''));
+        $this->assertSame([], $native->calls);
+        $response->withStatus(201);
+        $this->assertTrue($response->setCookie('first', 'yes'));
+        $this->assertTrue($response->write('0'));
+        $this->assertOutputConflict(fn() => $response->setIsChunk(false));
+        $this->assertFalse($response->redirect('/late'));
+        $this->assertFalse($response->setCookie('late'));
+        $this->assertTrue($response->write('B'));
+        $this->assertSame(['0', 'B'], $native->writtenContents);
+        $this->assertSame(201, $native->statusCode);
+        $this->assertTrue($response->__response());
+        $this->assertSame([null], $native->endedContents);
+    }
+
+    public function testExternalBodyCannotBeMixedWithOtherOutput(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->withBody(new Stream('existing'));
+        $this->assertOutputConflict(fn() => $response->setIsChunk(true));
+        $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
+        $this->assertTrue($response->__response());
+        $this->assertSame(['existing'], $native->endedContents);
+
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $body = $response->getBody();
+        $response->setIsChunk(true);
+        $response->write('first');
+        $body->write('unexpected');
+        $this->assertOutputConflict(fn() => $response->write('second'));
+        $this->assertOutputConflict(fn() => $response->__response());
+        $this->assertSame(0, $native->endCalls);
+        $response->withBody(new Stream());
+        $this->assertTrue($response->__response());
+        $this->assertSame(['first'], $native->writtenContents);
+        $this->assertSame([null], $native->endedContents);
+    }
+
+    public function testUnknownSizeBodyIsPreservedWhenSelectingChunkOrFile(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $body = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+        $body->method('getSize')->willReturn(null);
+        $body->expects($this->once())->method('__toString')->willReturn('payload');
+        $response->withBody($body);
+        $this->assertOutputConflict(fn() => $response->setIsChunk(true));
+        $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
+        $this->assertTrue($response->__response());
+        $this->assertSame(['payload'], $native->endedContents);
+    }
+
+    public function testSubmissionWithoutBufferedContentSkipsStreamCreation(): void
+    {
+        foreach (['empty', 'file', 'chunk'] as $mode) {
+            $response = new class(new FakeSwooleResponse()) extends Response {
+                protected function createBody(): Stream
+                {
+                    throw new \LogicException('Unexpected response body allocation');
+                }
+            };
+            if ($mode === 'file') {
+                $response->sendFile('file');
+            } elseif ($mode === 'chunk') {
+                $response->setIsChunk(true);
+                $response->write('data');
+            }
+            $this->assertTrue($response->__response());
+        }
+    }
+
+    public function testHeaderFailureStopsOutputAndIsNotRetried(): void
+    {
+        foreach (['status', 'header', 'cookie'] as $operation) {
+            $native = new FakeSwooleResponse();
+            $native->fail = $operation;
+            $response = new Response($native);
+            $response->setCookie('test');
+            $response->setIsChunk(true);
+            $this->assertFalse($response->write('data'));
+            $this->assertFalse($response->__response());
+            $this->assertSame([], $native->writtenContents);
+            $this->assertSame(1, array_count_values($native->calls)[$operation]);
+        }
     }
 
     public function testBufferedWritesRequireAllBytesToBeWritten(): void
@@ -214,14 +366,14 @@ class FakeSwooleResponse extends \Swoole\Http\Response
     {
         $this->statusCode = $http_code;
         $this->calls[] = 'status';
-        return true;
+        return $this->fail !== 'status';
     }
 
     public function header(string $key, array|string $value, bool $format = true): bool
     {
         $this->headers[] = [$key, $value];
         $this->calls[] = 'header';
-        return true;
+        return $this->fail !== 'header';
     }
 
     public function cookie(
@@ -238,7 +390,7 @@ class FakeSwooleResponse extends \Swoole\Http\Response
     ): bool {
         $this->cookies[] = func_get_args();
         $this->calls[] = 'cookie';
-        return true;
+        return $this->fail !== 'cookie';
     }
 
     public function end(?string $content = null): bool
