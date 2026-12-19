@@ -33,7 +33,9 @@ class Response extends MessageResponse
     }
 
     function end(){
-        $this->isEndResponse = self::STATUS_LOGICAL_END;
+        if ($this->isEndResponse === self::STATUS_NOT_END) {
+            $this->isEndResponse = self::STATUS_LOGICAL_END;
+        }
     }
 
     private function applyHeaders(): void
@@ -55,26 +57,25 @@ class Response extends MessageResponse
 
     function __response():bool
     {
-        $ret = false;
-        if($this->isEndResponse < self::STATUS_REAL_END){
-            $this->isEndResponse = self::STATUS_REAL_END;
-            $this->applyHeaders();
-            $write = $this->getBody()->__toString();
-            if($write !== '' && $this->isChunk){
-                $this->response->write($write);
-                $write = null;
-            }
-
-            if($this->sendFile != null){
-                $this->response->sendfile($this->sendFile);
-            }else{
-                $this->response->end($write);
-            }
-            return true;
+        if ($this->isEndResponse >= self::STATUS_REAL_END) {
+            $this->response = null;
+            return false;
         }
 
-        $this->response = null;
-        return $ret;
+        // 即使提交失败也可能已经发送了部分数据，不能重复提交。
+        $this->isEndResponse = self::STATUS_REAL_END;
+        $this->applyHeaders();
+        $write = (string) $this->getBody();
+        $written = true;
+        if ($write !== '' && $this->isChunk) {
+            $written = $this->response->write($write);
+            $write = null;
+        }
+
+        $ended = $this->sendFile != null
+            ? $this->response->sendfile($this->sendFile)
+            : $this->response->end($write);
+        return $written && $ended;
     }
 
     function isEndResponse()
@@ -83,17 +84,14 @@ class Response extends MessageResponse
     }
 
     function write(string $str){
-        if(!$this->isEndResponse()){
-            if ($this->isChunk){
-                $this->applyHeaders();
-                $this->getSwooleResponse()->write($str);
-            }else{
-                $this->getBody()->write($str);
-            }
-            return true;
-        }else{
+        if ($this->isEndResponse()) {
             return false;
         }
+        if ($this->isChunk) {
+            $this->applyHeaders();
+            return $this->getSwooleResponse()->write($str);
+        }
+        return $this->getBody()->write($str) === strlen($str);
     }
 
     function redirect($url,$status = Status::CODE_MOVED_TEMPORARILY):bool
@@ -136,9 +134,14 @@ class Response extends MessageResponse
 
     public function detach():?int
     {
+        if ($this->isEndResponse >= self::STATUS_REAL_END) {
+            return null;
+        }
         $fd = $this->response->fd;
+        if (!$this->response->detach()) {
+            return null;
+        }
         $this->isEndResponse = self::STATUS_RESPONSE_DETACH;
-        $this->response->detach();
         return $fd;
     }
 
@@ -163,7 +166,7 @@ class Response extends MessageResponse
 
     public function __destruct()
     {
-        $this->getBody()->close();
+        $this->closeBody();
         $this->response = null;
     }
 }

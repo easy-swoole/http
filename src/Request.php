@@ -39,20 +39,23 @@ class Request extends ServerRequest
 
     function getRequestParam(...$key)
     {
-        $data = $this->getParsedBody() + $this->getQueryParams();
-        if(empty($key)){
-            return $data;
-        }else{
-            $res = [];
-            foreach ($key as $item){
-                $res[$item] = $data[$item] ?? null;
-            }
-            if(count($key) == 1){
-                return array_shift($res);
-            }else{
-                return $res;
-            }
+        $post = $this->getParsedBody() ?? [];
+        $get = $this->getQueryParams();
+        if (!$key) {
+            return $post + $get;
         }
+
+        $single = count($key) === 1;
+        $result = [];
+        foreach ($key as $name) {
+            // POST 显式传 null 时仍然优先于同名的 GET 参数。
+            $value = array_key_exists($name, $post) ? $post[$name] : ($get[$name] ?? null);
+            if ($single) {
+                return $value;
+            }
+            $result[$name] = $value;
+        }
+        return $result;
     }
 
     function getSwooleRequest()
@@ -68,12 +71,14 @@ class Request extends ServerRequest
         $query = $this->request->server['query_string'] ?? '';
         $uri->withQuery($query);
         //host与port以header为准，防止经过proxy
-        if(isset($this->request->header['host'])){
-            $host = $this->request->header['host'];
-            $host = explode(":",$host);
-            $realHost = $host[0];
-            $port = $host[1] ?? null;
-        }else{
+        $host = $this->getHeader('host')[0] ?? null;
+        if ($host !== null) {
+            // IPv6 地址中的冒号不分隔端口，例如 [::1]:8080。
+            $bracket = strrpos($host, ']');
+            $separator = strpos($host, ':', $bracket === false ? 0 : $bracket + 1);
+            $realHost = $separator === false ? $host : substr($host, 0, $separator);
+            $port = $separator === false ? null : substr($host, $separator + 1);
+        } else {
             $realHost = '127.0.0.1';
             $port = $this->request->server['server_port'];
         }

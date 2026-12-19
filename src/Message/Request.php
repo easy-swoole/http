@@ -75,24 +75,27 @@ class Request extends Message implements RequestInterface
 
     public function withUri(UriInterface $uri, $preserveHost = false)
     {
-        if ($uri === $this->uri) {
+        $this->uri = $uri;
+        $host = $uri->getHost();
+        if ($host === null || $host === '') {
             return $this;
         }
-        $this->uri = $uri;
-        if (!$preserveHost) {
-            $host = $this->uri->getHost();
-            if (!empty($host)) {
-                if (($port = $this->uri->getPort()) !== null) {
-                    $host .= ':' . $port;
+
+        $header = 'Host';
+        foreach ($this->getHeaders() as $name => $values) {
+            if (strcasecmp($name, 'Host') === 0) {
+                if ($preserveHost && ($values[0] ?? '') !== '') {
+                    return $this;
                 }
-                if ($this->getHeader('host')) {
-                    $header = $this->getHeader('host');
-                } else {
-                    $header = 'Host';
-                }
-                $this->withHeader($header, $host);
+                $header = $name;
+                break;
             }
         }
+        $port = $uri->getPort();
+        if ($port !== null) {
+            $host .= ':' . $port;
+        }
+        $this->withHeader($header, $host);
         return $this;
     }
 }

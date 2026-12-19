@@ -63,6 +63,48 @@ class ControllerTest extends TestCase
         $this->assertSame('first-2', (string) $response->getBody());
     }
 
+    public function testInvalidJsonResultThrowsJsonException(): void
+    {
+        $controller = new ControllerFixture(new Request(), new Response(), 'jsonResult');
+
+        $this->expectException(\JsonException::class);
+        $this->expectExceptionCode(JSON_ERROR_INF_OR_NAN);
+        $controller->jsonResult(NAN);
+    }
+
+    public function testFailedJsonEncodingCallsExceptionHandlerAndLeavesResponseUntouched(): void
+    {
+        $response = new Response();
+        $response->write('existing');
+        $controller = new ControllerFixture(new Request(), $response, 'jsonResult');
+
+        $this->assertNull($controller->__hook([NAN]));
+        $this->assertCount(1, $controller->exceptions);
+        $this->assertSame(['jsonResult'], $controller->afterActions);
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertFalse($response->hasHeader('Content-type'));
+        $this->assertSame('existing', (string) $response->getBody());
+    }
+
+    public function testEndedResponseSkipsJsonEncoding(): void
+    {
+        $response = new Response();
+        $response->end();
+        $controller = new ControllerFixture(new Request(), $response, 'jsonResult');
+
+        $this->assertFalse($controller->jsonResult(NAN));
+    }
+
+    public function testAfterActionFailureCancelsPendingForward(): void
+    {
+        $controller = new ControllerFixture(new Request(), new Response(), 'forward');
+        $this->assertSame('/next', $controller->__hook());
+
+        $controller->failAfterAction = true;
+        $this->assertNull($controller->__hook());
+        $this->assertSame(['after failed'], $controller->exceptions);
+    }
+
     public function testRestControllerMapsMethodToAction(): void
     {
         $request = new Request();
@@ -79,6 +121,7 @@ class ControllerTest extends TestCase
 class ControllerFixture extends Controller
 {
     public bool $allowRequest = true;
+    public bool $failAfterAction = false;
     public array $afterActions = [];
     public array $exceptions = [];
 
@@ -97,6 +140,16 @@ class ControllerFixture extends Controller
         throw new \RuntimeException('action failed');
     }
 
+    public function jsonResult($value): bool
+    {
+        return $this->writeJson(201, $value);
+    }
+
+    public function forward(): string
+    {
+        return '/next';
+    }
+
     protected function onRequest(?string $action): ?bool
     {
         return $this->allowRequest;
@@ -105,6 +158,9 @@ class ControllerFixture extends Controller
     protected function afterAction(?string $actionName): void
     {
         $this->afterActions[] = $actionName;
+        if ($this->failAfterAction) {
+            throw new \RuntimeException('after failed');
+        }
     }
 
     protected function onException(\Throwable $throwable): void

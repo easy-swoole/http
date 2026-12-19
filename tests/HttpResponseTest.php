@@ -2,6 +2,9 @@
 
 namespace EasySwoole\Http\Tests;
 
+use EasySwoole\Http\AbstractInterface\Controller;
+use EasySwoole\Http\Message\Stream;
+use EasySwoole\Http\Request;
 use EasySwoole\Http\Response;
 use PHPUnit\Framework\TestCase;
 
@@ -13,8 +16,103 @@ class HttpResponseTest extends TestCase
         $response = new Response($swooleResponse);
 
         $this->assertTrue($response->__response());
+        $response->end();
+        $this->assertSame(Response::STATUS_REAL_END, $response->isEndResponse());
         $this->assertFalse($response->__response());
         $this->assertSame(1, $swooleResponse->endCalls);
+    }
+
+    public function testEndCannotReopenDetachedResponse(): void
+    {
+        $native = new FakeSwooleResponse();
+        $native->fd = 42;
+        $response = new Response($native);
+
+        $this->assertSame(42, $response->detach());
+        $response->end();
+        $this->assertSame(Response::STATUS_RESPONSE_DETACH, $response->isEndResponse());
+        $this->assertNull($response->detach());
+        $this->assertFalse($response->__response());
+        $this->assertSame(0, $native->endCalls);
+    }
+
+    public function testFailedDetachLeavesResponseAvailable(): void
+    {
+        $native = new FakeSwooleResponse();
+        $native->fd = 42;
+        $native->fail = 'detach';
+        $response = new Response($native);
+
+        $this->assertNull($response->detach());
+        $this->assertSame(Response::STATUS_NOT_END, $response->isEndResponse());
+        $this->assertTrue($response->__response());
+    }
+
+    public function testFailedSubmissionIsReportedAndNeverRetried(): void
+    {
+        foreach (['end', 'sendfile', 'write'] as $operation) {
+            $native = new FakeSwooleResponse();
+            $native->fail = $operation;
+            $response = new Response($native);
+            if ($operation === 'sendfile') {
+                $response->sendFile('/tmp/download.txt');
+            } elseif ($operation === 'write') {
+                $response->write('buffered');
+                $response->setIsChunk(true);
+            }
+            $this->assertFalse($response->__response(), $operation);
+            $this->assertSame(Response::STATUS_REAL_END, $response->isEndResponse());
+            $this->assertFalse($response->__response());
+            $this->assertSame(1, array_count_values($native->calls)[$operation]);
+        }
+    }
+
+    public function testChunkJsonSetsHeadersBeforeWritingAndReportsWriteFailure(): void
+    {
+        $native = new FakeSwooleResponse();
+        $native->fail = 'write';
+        $response = new Response($native);
+        $response->setIsChunk(true);
+        $controller = new class(new Request(), $response, 'denied') extends Controller {
+            public function denied(): bool
+            {
+                return $this->writeJson(401, null, 'denied');
+            }
+        };
+
+        $this->assertFalse($controller->__hook());
+        $this->assertSame(401, $native->statusCode);
+        $this->assertContains(['Content-type', 'application/json;charset=utf-8'], $native->headers);
+        $this->assertSame(['status', 'header', 'header', 'write'], $native->calls);
+    }
+
+    public function testBufferedWritesRequireAllBytesToBeWritten(): void
+    {
+        $response = new Response();
+        $this->assertTrue($response->write(''));
+        $response->withBody(new class extends Stream {
+            public function write(string $string): int
+            {
+                return 1;
+            }
+        });
+        $this->assertFalse($response->write('abc'));
+    }
+
+    public function testDestroyingUnusedResponseDoesNotCreateBody(): void
+    {
+        $response = new class extends Response {
+            public static int $allocations = 0;
+
+            protected function createBody(): Stream
+            {
+                self::$allocations++;
+                return parent::createBody();
+            }
+        };
+        $class = $response::class;
+        unset($response);
+        $this->assertSame(0, $class::$allocations);
     }
 
     public function testBufferedResponseIsTransferredToSwooleResponse(): void
@@ -106,6 +204,7 @@ class FakeSwooleResponse extends \Swoole\Http\Response
     public array $sentFiles = [];
     public int $endCalls = 0;
     public array $calls = [];
+    public string $fail = '';
 
     public function __construct()
     {
@@ -147,19 +246,25 @@ class FakeSwooleResponse extends \Swoole\Http\Response
         $this->endCalls++;
         $this->calls[] = 'end';
         $this->endedContents[] = $content;
-        return true;
+        return $this->fail !== 'end';
     }
 
     public function write(string $content): bool
     {
         $this->writtenContents[] = $content;
         $this->calls[] = 'write';
-        return true;
+        return $this->fail !== 'write';
     }
 
     public function sendfile(string $filename, int $offset = 0, int $length = 0): bool
     {
         $this->sentFiles[] = $filename;
-        return true;
+        $this->calls[] = 'sendfile';
+        return $this->fail !== 'sendfile';
+    }
+
+    public function detach(): bool
+    {
+        return $this->fail !== 'detach';
     }
 }

@@ -47,4 +47,34 @@ class RequestMessageTest extends TestCase
 
         $this->assertSame(['original.example'], $request->getHeader('Host'));
     }
+
+    public function testChangingUriReplacesExistingHostWithoutChangingHeaderName(): void
+    {
+        foreach (['host', 'Host', 'HOST'] as $name) {
+            $request = new Request();
+            $request->withHeader($name, 'old.example');
+            $request->withUri(new Uri('https://[::1]:8443/path'));
+
+            $this->assertSame([$name => ['[::1]:8443']], $request->getHeaders());
+        }
+    }
+
+    public function testPreserveHostFillsMissingOrEmptyHost(): void
+    {
+        $request = new Request();
+        $request->withUri(new Uri('https://first.example'), true);
+        $this->assertSame(['first.example'], $request->getHeader('Host'));
+        $request->withHeader('Host', '');
+        $request->withUri(new Uri('https://second.example'), true);
+        $this->assertSame(['second.example'], $request->getHeader('Host'));
+    }
+
+    public function testChangingCurrentUriInPlaceRefreshesHost(): void
+    {
+        $request = new Request('GET', new Uri('https://old.example'));
+        $request->withHeader('host', 'old.example');
+        $request->withUri($request->getUri()->withHost('new.example'));
+
+        $this->assertSame(['new.example'], $request->getHeader('host'));
+    }
 }

@@ -79,6 +79,26 @@ class RequestTest extends TestCase
         $this->assertCount(1, $request->getHeaders());
     }
 
+    public function testUriParsesHostAndPortWithoutSplittingIpv6Address(): void
+    {
+        $source = new FakeSwooleRequest();
+        foreach ([
+            ['[::1]:8080', '[::1]', '8080'],
+            ['[2001:db8::1]', '[2001:db8::1]', null],
+            ['Example.com:8080', 'example.com', '8080'],
+            ['example.com', 'example.com', null],
+        ] as [$header, $host, $port]) {
+            $source->header = ['Host' => $header];
+            $uri = (new Request($source))->getUri();
+            $this->assertSame($host, $uri->getHost());
+            $this->assertSame($port, $uri->getPort());
+        }
+        $source->header = [];
+        $uri = (new Request($source))->getUri();
+        $this->assertSame('127.0.0.1', $uri->getHost());
+        $this->assertSame(80, $uri->getPort());
+    }
+
     public function testMissingSwooleHeadersProduceEmptyHeaderCollection(): void
     {
         $swooleRequest = new FakeSwooleRequest();
@@ -125,6 +145,25 @@ class RequestTest extends TestCase
         $this->assertSame('avatar.txt', $upload->getClientFilename());
         $this->assertSame('text/plain', $upload->getClientMediaType());
         $this->assertSame('avatar-content', (string) $upload->getStream());
+    }
+
+    public function testSelectedRequestParametersMatchFullMergeIncludingExplicitNull(): void
+    {
+        $request = new Request();
+        $post = ['id' => null, 0 => false, 'amount' => 0, 'name' => ''];
+        $query = ['id' => 7, 0 => true, 'amount' => 2, 'name' => 'a', 2 => 'query'];
+        $request->withParsedBody($post)->withQueryParams($query);
+
+        $this->assertSame($post + $query, $request->getRequestParam());
+        $this->assertNull($request->getRequestParam('id'));
+        $this->assertSame('query', $request->getRequestParam(key: 2));
+        $this->assertSame(['id' => null], $request->getRequestParam('id', 'id'));
+        $this->assertSame(
+            [2 => 'query', 'name' => '', 0 => false, 'id' => null, 'amount' => 0, 'missing' => null],
+            $request->getRequestParam(2, 'name', 0, 'id', 'amount', 'missing')
+        );
+        $request->withParsedBody(null);
+        $this->assertSame(7, $request->getRequestParam('id'));
     }
 
     public function testMultipleUploadedFilesAreNormalized(): void
