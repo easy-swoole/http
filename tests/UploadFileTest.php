@@ -8,6 +8,91 @@ use PHPUnit\Framework\TestCase;
 
 class UploadFileTest extends TestCase
 {
+    public function testPartialUploadCannotOverwriteAnExistingFile(): void
+    {
+        $source = tempnam(sys_get_temp_dir(), 'upload-source-');
+        $target = $source . '-target';
+        file_put_contents($source, 'partial');
+        file_put_contents($target, 'original');
+
+        try {
+            $upload = new UploadFile($source, 7, UPLOAD_ERR_PARTIAL);
+            $this->assertSame(UPLOAD_ERR_PARTIAL, $upload->getError());
+            $this->expectException(FileException::class);
+            $upload->moveTo($target);
+        } finally {
+            $contents = file_get_contents($target);
+            unlink($source);
+            unlink($target);
+            $this->assertSame('original', $contents);
+        }
+    }
+
+    public function testSizeMismatchKeepsOriginalAndRemovesTemporaryFile(): void
+    {
+        $source = tempnam(sys_get_temp_dir(), 'upload-source-');
+        $dir = $source . '-dir';
+        mkdir($dir);
+        $target = $dir . '/avatar';
+        file_put_contents($source, 'short');
+        file_put_contents($target, 'original');
+
+        try {
+            $upload = new UploadFile($source, 10, UPLOAD_ERR_OK);
+            $this->expectException(FileException::class);
+            $upload->moveTo($target);
+        } finally {
+            $files = array_values(array_diff(scandir($dir), ['.', '..']));
+            $contents = is_file($target) ? file_get_contents($target) : null;
+            foreach ($files as $file) {
+                unlink($dir . '/' . $file);
+            }
+            rmdir($dir);
+            unlink($source);
+            $this->assertSame(['avatar'], $files);
+            $this->assertSame('original', $contents);
+        }
+    }
+
+    public function testReplacingFilePreservesExistingPermissions(): void
+    {
+        $source = tempnam(sys_get_temp_dir(), 'upload-source-');
+        $target = $source . '-target';
+        file_put_contents($source, 'new');
+        file_put_contents($target, 'original');
+        chmod($target, 0640);
+
+        try {
+            (new UploadFile($source, 3, UPLOAD_ERR_OK))->moveTo($target);
+            clearstatcache(true, $target);
+            $this->assertSame('new', file_get_contents($target));
+            $this->assertSame(0640, fileperms($target) & 0777);
+        } finally {
+            unlink($source);
+            unlink($target);
+        }
+    }
+
+    public function testReplacingLinkedFileKeepsSymbolicLink(): void
+    {
+        $source = tempnam(sys_get_temp_dir(), 'upload-source-');
+        $target = $source . '-target';
+        $link = $source . '-link';
+        file_put_contents($source, 'new');
+        file_put_contents($target, 'original');
+        symlink($target, $link);
+
+        try {
+            (new UploadFile($source, 3, UPLOAD_ERR_OK))->moveTo($link);
+            $this->assertTrue(is_link($link));
+            $this->assertSame('new', file_get_contents($target));
+        } finally {
+            unlink($source);
+            unlink($link);
+            unlink($target);
+        }
+    }
+
     public function testMoveEmptyFile(): void
     {
         $source = tempnam(sys_get_temp_dir(), 'upload-source-');
