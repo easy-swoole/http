@@ -4,6 +4,7 @@ namespace EasySwoole\Http\Tests;
 
 use EasySwoole\Http\Exception\FileException;
 use EasySwoole\Http\Message\UploadFile;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class UploadFileTest extends TestCase
@@ -28,17 +29,26 @@ class UploadFileTest extends TestCase
         }
     }
 
-    public function testSizeMismatchKeepsOriginalAndRemovesTemporaryFile(): void
+    public static function mismatchedSizes(): array
+    {
+        return [
+            'short source' => [5, 10],
+            'extra byte after a full chunk' => [1048577, 1048576],
+        ];
+    }
+
+    #[DataProvider('mismatchedSizes')]
+    public function testSizeMismatchKeepsOriginalAndRemovesTemporaryFile(int $actual, int $declared): void
     {
         $source = tempnam(sys_get_temp_dir(), 'upload-source-');
         $dir = $source . '-dir';
         mkdir($dir);
         $target = $dir . '/avatar';
-        file_put_contents($source, 'short');
+        file_put_contents($source, str_repeat('x', $actual));
         file_put_contents($target, 'original');
 
         try {
-            $upload = new UploadFile($source, 10, UPLOAD_ERR_OK);
+            $upload = new UploadFile($source, $declared, UPLOAD_ERR_OK);
             $this->expectException(FileException::class);
             $upload->moveTo($target);
         } finally {
@@ -140,6 +150,27 @@ class UploadFileTest extends TestCase
             if (is_file($source)) {
                 unlink($source);
             }
+            if (is_file($target)) {
+                unlink($target);
+            }
+        }
+    }
+
+    public function testMovePreservesFullChunksAndPartialTail(): void
+    {
+        $source = tempnam(sys_get_temp_dir(), 'upload-source-');
+        $target = $source . '-target';
+
+        try {
+            $size = file_put_contents($source, str_repeat('a', 1024 * 1024));
+            $size += file_put_contents($source, str_repeat('b', 1024 * 1024), FILE_APPEND);
+            foreach (['', "\0tail"] as $tail) {
+                $size += file_put_contents($source, $tail, FILE_APPEND);
+                (new UploadFile($source, $size, UPLOAD_ERR_OK))->moveTo($target);
+                $this->assertSame(hash_file('sha256', $source), hash_file('sha256', $target));
+            }
+        } finally {
+            unlink($source);
             if (is_file($target)) {
                 unlink($target);
             }

@@ -15,6 +15,8 @@ use Psr\Http\Message\UploadedFileInterface;
 
 class UploadFile implements UploadedFileInterface
 {
+    private const COPY_CHUNK_SIZE = 1024 * 1024;
+
     private $tempName;
     private Stream|null $stream = null;
     private $size;
@@ -98,8 +100,18 @@ class UploadFile implements UploadedFileInterface
             if ($mode !== null && !chmod($temporary, $mode & 0777)) {
                 throw new FileException(sprintf('Unable to preserve permissions for %s', $targetPath));
             }
-            $movedSize = stream_copy_to_stream($stream->getStreamResource(), $targetStream);
-            if (!fclose($targetStream) || $movedSize === false || $movedSize !== $this->size) {
+            // 限制单次复制长度，降低并发复制大文件时的进程内存峰值。
+            $source = $stream->getStreamResource();
+            $movedSize = 0;
+            do {
+                $copied = stream_copy_to_stream($source, $targetStream, self::COPY_CHUNK_SIZE);
+                if ($copied === false) {
+                    throw new FileException(sprintf('File upload specified path(%s) interrupted', $targetPath));
+                }
+                $movedSize += $copied;
+            } while ($copied > 0);
+
+            if (!fclose($targetStream) || $movedSize !== $this->size) {
                 throw new FileException(sprintf('File upload specified path(%s) interrupted', $targetPath));
             }
             if (!rename($temporary, $targetPath)) {
