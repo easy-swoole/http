@@ -120,17 +120,65 @@ final class UploadFileTest extends TestCase
         }
     }
 
+    private function assertOpenFailure(UploadFile $file, string $destination, string $expectedPath): void
+    {
+        $warnings = [];
+        set_error_handler(static function (int $level, string $message) use (&$warnings): bool {
+            $warnings[] = [$level, $message];
+            return true;
+        }, E_WARNING);
+        try {
+            $file->moveTo($destination);
+            $this->fail('Expected an open failure');
+        } catch (FileException) {
+            $this->assertCount(1, $warnings);
+            [$level, $message] = $warnings[0];
+            $this->assertSame(E_WARNING, $level);
+            $this->assertStringContainsString('fopen(' . $expectedPath, $message);
+        } finally {
+            restore_error_handler();
+        }
+    }
+
     public function testMissingSourceCanBeRetried(): void
     {
         $path = $this->dir . '/later';
         $file = new UploadFile($path, 2, 0);
+        $this->assertOpenFailure($file, $this->target, $path);
+        $this->assertOriginal();
+        file_put_contents($path, 'ok');
+        $file->moveTo($this->target);
+        $this->assertSame('ok', file_get_contents($this->target));
+    }
+
+    public function testCleanupFailurePreservesOriginalExceptionAndAllowsRetry(): void
+    {
+        $source = $this->dir . '/later';
+        $file = new UploadFile($source, 2, UPLOAD_ERR_OK);
+        $original = new FileException('Cannot open source');
+        set_error_handler(function (int $level, string $message) use ($original, $source): never {
+            if (str_contains($message, 'fopen(' . $source)) {
+                // Simulate another process removing the intermediate file before cleanup.
+                $temporary = glob($this->dir . '/.upload-*');
+                $this->assertCount(1, $temporary);
+                unlink($temporary[0]);
+                throw $original;
+            }
+            throw new \ErrorException($message, 0, $level);
+        }, E_WARNING);
         try {
             $file->moveTo($this->target);
-            $this->fail('Missing source');
-        } catch (FileException) {
-            $this->assertOriginal();
+            $this->fail('Expected the original failure');
+        } catch (FileException $error) {
+            $this->assertSame($original, $error);
+            $this->assertInstanceOf(\ErrorException::class, $error->getPrevious());
+            $this->assertStringContainsString('unlink(', $error->getPrevious()->getMessage());
+        } finally {
+            restore_error_handler();
         }
-        file_put_contents($path, 'ok');
+
+        $this->assertOriginal();
+        file_put_contents($source, 'ok');
         $file->moveTo($this->target);
         $this->assertSame('ok', file_get_contents($this->target));
     }
@@ -142,7 +190,9 @@ final class UploadFileTest extends TestCase
         $stream->read(2);
         symlink($this->target, $this->dir . '/link');
         symlink($this->dir . '/missing', $this->dir . '/dangling');
-        foreach (['/missing/x', '/link', '/dangling', ''] as $path) {
+        $this->assertOpenFailure($file, $this->dir . '/missing/x', $this->dir . '/missing/');
+        $this->assertSame(2, $stream->tell());
+        foreach (['/link', '/dangling', ''] as $path) {
             try {
                 $file->moveTo($this->dir . $path);
                 $this->fail('Invalid target accepted');

@@ -30,9 +30,4 @@ class Utility
         }
         return $text;
     }
-
-    public static function headerItemToArray(string $header): array
-    {
-        return array_map('trim', explode(',', $header));
-    }
 }

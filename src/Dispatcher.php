@@ -6,6 +6,7 @@ use EasySwoole\Http\AbstractInterface\Controller;
 use EasySwoole\Http\AbstractInterface\RouterInterface;
 use EasySwoole\Http\Exception\RouterError;
 use FastRoute\Dispatcher as Matcher;
+use Swoole\Coroutine\Channel;
 
 class Dispatcher
 {
@@ -13,6 +14,10 @@ class Dispatcher
 
     /** null until initialized, false if no Router exists. */
     private Matcher|false|null $matcher = null;
+    private ?Channel $waitInit = null;
+
+    /** @var array<string, string> Lowercase relative class name => fully qualified class name. */
+    private array $controllerMap = [];
 
     public function __construct(private readonly DispatcherConfig $config = new DispatcherConfig())
     {
@@ -23,24 +28,78 @@ class Dispatcher
         return $this->config;
     }
 
-    private function initRouter(): void
+    public function initialize(): void
     {
         if ($this->matcher !== null) {
             return;
         }
 
+        if ($this->waitInit !== null) {
+            $channel = $this->waitInit;
+            $channel->pop();
+            if ($channel->errCode !== SWOOLE_CHANNEL_CLOSED || $this->matcher === null) {
+                throw new \RuntimeException('Dispatcher not initialized');
+            }
+            return;
+        }
+
+        $channel = $this->waitInit = new Channel(1);
+        try {
+            $map = $this->buildControllerMap();
+            $matcher = $this->buildRouter();
+
+            // Publish both results together. A false matcher is a ready dispatcher.
+            $this->controllerMap = $map;
+            $this->matcher = $matcher;
+        } finally {
+            // close() can resume waiters immediately, including a retry after failure.
+            $this->waitInit = null;
+            $channel->close();
+        }
+    }
+
+    /** @return array<string, string> */
+    private function buildControllerMap(): array
+    {
+        $dir = $this->config->getControllerDir();
+        if ($dir === '') {
+            return [];
+        }
+
+        $prefix = $this->config->getNamespacePrefix();
+        $prefix = $prefix === '' ? '' : $prefix . '\\';
+        $files = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS)
+        );
+        $map = [];
+        foreach ($files as $file) {
+            if ($file->getExtension() !== 'php' || !$file->isFile()) {
+                continue;
+            }
+            $relative = str_replace(DIRECTORY_SEPARATOR, '\\', substr($files->getSubPathname(), 0, -4));
+            $key = strtolower($relative);
+            $class = $prefix . $relative;
+            if (isset($map[$key])) {
+                throw new RouterError("Conflicting controller files for {$class} and {$map[$key]}");
+            }
+            $map[$key] = $class;
+        }
+        return $map;
+    }
+
+    private function buildRouter(): Matcher|false
+    {
         $config = $this->config;
         $prefix = $config->getNamespacePrefix();
         $class = $prefix === '' ? 'Router' : $prefix . '\\Router';
         if (!class_exists($class)) {
-            $this->matcher = false;
-            return;
+            return false;
         }
         if (!is_subclass_of($class, RouterInterface::class)) {
             throw new RouterError("{$class} must implement RouterInterface");
         }
 
-        $this->matcher = \FastRoute\simpleDispatcher(
+        return \FastRoute\simpleDispatcher(
             static function (\FastRoute\RouteCollector $routes) use ($class, $config): void {
                 $class::initialize($routes, $config);
             }
@@ -49,7 +108,9 @@ class Dispatcher
 
     public function dispatch(Request $request, Response $response): void
     {
-        $this->initRouter();
+        if ($this->matcher === null) {
+            $this->initialize();
+        }
         try {
             $path = $this->resolveRoute($request, $response);
             if ($path !== null) {
@@ -147,26 +208,23 @@ class Dispatcher
 
         // Only the last segment may be an action. Validate the common prefix once.
         $last = array_pop($segments);
-        $prefix = $this->config->getNamespacePrefix();
         foreach ($segments as $segment) {
             if (!preg_match(self::CLASS_SEGMENT, $segment)) {
                 return null;
             }
-            $prefix = ($prefix === '' ? '' : $prefix . '\\') . ucfirst($segment);
         }
 
+        $parent = implode('\\', $segments);
         $class = null;
         $action = 'index';
         if ($last !== null && $count <= $depth && preg_match(self::CLASS_SEGMENT, $last)) {
-            $full = ($prefix === '' ? '' : $prefix . '\\') . ucfirst($last);
-            $class = $this->findControllerClass($full, true);
+            $class = $this->findControllerClass($parent === '' ? $last : $parent . '\\' . $last);
         }
         if ($class === null) {
-            $class = $this->findControllerClass($prefix, $segments !== []);
+            $class = $this->findControllerClass($parent);
             $action = $last ?? 'index';
         }
 
-        // Never retain the spelling supplied by a request in the worker's class cache.
         if ($class === null || !is_subclass_of($class, Controller::class)) {
             return null;
         }
@@ -176,12 +234,14 @@ class Dispatcher
         return [$class, $action];
     }
 
-    private function findControllerClass(string $class, bool $hasSegments): ?string
+    private function findControllerClass(string $relative): ?string
     {
-        if ($hasSegments && class_exists($class)) {
-            return $class;
+        $key = strtolower($relative);
+        $candidate = $key === '' ? null : ($this->controllerMap[$key] ?? null);
+        if ($candidate !== null && class_exists($candidate)) {
+            return $candidate;
         }
-        $index = $class === '' ? 'Index' : $class . '\\Index';
-        return class_exists($index) ? $index : null;
+        $index = $this->controllerMap[$key === '' ? 'index' : $key . '\\index'] ?? null;
+        return $index !== null && class_exists($index) ? $index : null;
     }
 }

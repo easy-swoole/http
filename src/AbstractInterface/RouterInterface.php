@@ -7,6 +7,6 @@ use FastRoute\RouteCollector;
 
 interface RouterInterface
 {
-    /** Register synchronously before the first route lookup. */
+    /** Finish registration before returning. Do not re-enter the same dispatcher. */
     public static function initialize(RouteCollector $routes, DispatcherConfig $config): void;
 }

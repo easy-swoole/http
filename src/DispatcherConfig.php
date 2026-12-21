@@ -18,7 +18,8 @@ final class DispatcherConfig
         string $namespacePrefix = '',
         int $maxDepth = 5,
         private bool $globalMode = false,
-        private bool $pathInfoMode = false
+        private bool $pathInfoMode = false,
+        private string $controllerDir = ''
     ) {
         $this->setNamespacePrefix($namespacePrefix);
         $this->setMaxDepth($maxDepth);
@@ -32,6 +33,17 @@ final class DispatcherConfig
     public function setNamespacePrefix(string $space): static
     {
         $this->namespacePrefix = trim($space, '\\');
+        return $this;
+    }
+
+    public function getControllerDir(): string
+    {
+        return $this->controllerDir;
+    }
+
+    public function setControllerDir(string $controllerDir): static
+    {
+        $this->controllerDir = $controllerDir;
         return $this;
     }
 

@@ -85,17 +85,22 @@ final class Response extends Message\Response
             return true;
         }
 
+        $this->writeStream($body, $data);
+        return true;
+    }
+
+    private function writeStream(StreamInterface $body, string $data): void
+    {
         if ($body->write($data) !== strlen($data)) {
             throw new \RuntimeException('Incomplete response write');
         }
-        return true;
     }
 
     protected function createBody(): StreamInterface
     {
         $body = new Message\Stream('');
         if ($this->buffer !== '') {
-            $body->write($this->buffer);
+            $this->writeStream($body, $this->buffer);
             $this->buffer = '';
         }
         return $body;

@@ -25,7 +25,7 @@ class Uri implements UriInterface
         }
         $this->scheme = strtolower($parts['scheme'] ?? '');
         $this->host = strtolower($parts['host'] ?? '');
-        $this->userInfo = ($parts['user'] ?? '') . (isset($parts['pass']) ? ':' . $parts['pass'] : '');
+        $this->userInfo = self::formatUserInfo($parts['user'] ?? '', $parts['pass'] ?? null);
         $this->port = $parts['port'] ?? null;
         $this->path = $parts['path'] ?? '';
         $this->query = $parts['query'] ?? '';
@@ -34,6 +34,9 @@ class Uri implements UriInterface
 
     public function getAuthority()
     {
+        if ($this->host === '') {
+            return '';
+        }
         $prefix = $this->userInfo === '' ? '' : $this->userInfo . '@';
         return $prefix . $this->host . ($this->port === null ? '' : ':' . $this->port);
     }
@@ -45,7 +48,7 @@ class Uri implements UriInterface
 
     public function withScheme($scheme)
     {
-        $this->scheme = $scheme;
+        $this->scheme = strtolower($scheme);
         return $this;
     }
 
@@ -56,8 +59,13 @@ class Uri implements UriInterface
 
     public function withUserInfo($user, $password = null)
     {
-        $this->userInfo = $user . ($password === null ? '' : ':' . $password);
+        $this->userInfo = self::formatUserInfo($user, $password);
         return $this;
+    }
+
+    private static function formatUserInfo(string $user, ?string $password): string
+    {
+        return $user === '' || $password === null ? $user : $user . ':' . $password;
     }
 
     public function getHost()
@@ -120,7 +128,7 @@ class Uri implements UriInterface
         $uri = $this->scheme === '' ? '' : $this->scheme . ':';
         $authority = $this->getAuthority();
         $path = $this->path;
-        if ($authority !== '' || $this->scheme === 'file') {
+        if ($authority !== '') {
             $uri .= '//' . $authority;
         }
         if ($authority !== '' && $path !== '' && $path[0] !== '/') {

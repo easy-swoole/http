@@ -4,6 +4,7 @@ namespace EasySwoole\Http\Tests;
 
 use EasySwoole\Http\Message\Request;
 use EasySwoole\Http\Message\Uri;
+use EasySwoole\Http\Utility;
 use PHPUnit\Framework\TestCase;
 
 class RequestMessageTest extends TestCase
@@ -23,12 +24,15 @@ class RequestMessageTest extends TestCase
         $this->assertSame('*', $request->getRequestTarget());
     }
 
-    public function testMethodIsNormalizedToUppercase(): void
+    public function testConstructorSetterAndRequestLinePreserveMethodCase(): void
     {
-        $request = new Request();
-        $request->withMethod('post');
-
-        $this->assertSame('POST', $request->getMethod());
+        foreach (['POST', 'post', 'MiXeD'] as $method) {
+            $this->assertSame($method, (new Request($method))->getMethod());
+            $request = new Request();
+            $this->assertSame($request, $request->withMethod($method));
+            $this->assertSame($method, $request->getMethod());
+            $this->assertSame("$method / HTTP/1.1\r\n\r\n", Utility::toString($request, false));
+        }
     }
 
     public function testChangingUriUpdatesHostHeader(): void

@@ -53,7 +53,7 @@ class Request extends Message implements RequestInterface
 
     public function withMethod($method)
     {
-        $this->method = strtoupper($method);
+        $this->method = $method;
         return $this;
     }
 

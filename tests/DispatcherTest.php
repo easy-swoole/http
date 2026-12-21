@@ -16,6 +16,7 @@ use PHPUnit\Framework\TestCase;
 final class DispatcherTest extends TestCase
 {
     private const PREFIX = __NAMESPACE__ . '\\Fixtures\\Dispatch';
+    private const DIR = __DIR__ . '/Fixtures/Dispatch';
 
     private function runRequest(Dispatcher $dispatcher, string $path, string $method = 'GET'): Response
     {
@@ -31,7 +32,8 @@ final class DispatcherTest extends TestCase
     public function testRouteParametersArePerRequestAndCachesUseClassNames(): void
     {
         $dispatcher = new Dispatcher();
-        $dispatcher->getConfig()->setNamespacePrefix('\\' . self::PREFIX . '\\');
+        $dispatcher->getConfig()->setNamespacePrefix('\\' . self::PREFIX . '\\')->setControllerDir(self::DIR);
+        $this->assertSame(self::DIR, $dispatcher->getConfig()->getControllerDir());
         $initial = Router::$registrations;
         $this->assertSame(self::PREFIX, $dispatcher->getConfig()->getNamespacePrefix());
         $this->assertSame('hello', (string) $this->runRequest($dispatcher, '')->getBody());
@@ -66,7 +68,7 @@ final class DispatcherTest extends TestCase
     public function testPathModeControlsOnlyMatchingAndPreservesOriginalUri(): void
     {
         foreach ([true, false] as $mode) {
-            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode));
+            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode, controllerDir: self::DIR));
             $expected = $mode ? 'report.v1' : 'report.v1.pdf';
             $this->assertSame($expected, (string) $this->runRequest($dispatcher, '/download/report.v1.pdf')->getBody());
             $this->assertSame($mode ? 'hello' : 'index', (string) $this->runRequest($dispatcher, '/download/index')->getBody());
@@ -79,10 +81,40 @@ final class DispatcherTest extends TestCase
         }
     }
 
+    public function testDotSegmentsSurviveMatchingAndControllerFallback(): void
+    {
+        foreach ([true, false] as $mode) {
+            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode, controllerDir: self::DIR));
+            $this->assertSame('index', (string) $this->runRequest($dispatcher, '/.well-known')->getBody());
+            foreach (['.env', '.env.local'] as $name) {
+                $this->assertSame($name, (string) $this->runRequest($dispatcher, '/download/' . $name)->getBody());
+            }
+            foreach (['/.env', '/index/.git'] as $path) {
+                $response = $this->runRequest($dispatcher, $path);
+                $this->assertSame(404, $response->getStatusCode());
+                $this->assertSame('', (string) $response->getBody());
+            }
+        }
+    }
+
+    public function testMethodCaseIsSignificantForRoutesAndRestActions(): void
+    {
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: self::DIR));
+        $this->assertSame('MiXeD', (string) $this->runRequest($dispatcher, '/custom', 'MiXeD')->getBody());
+        $this->assertSame(405, $this->runRequest($dispatcher, '/custom', 'MIXED')->getStatusCode());
+        foreach (['get', 'head'] as $method) {
+            $response = $this->runRequest($dispatcher, '/resource', $method);
+            $this->assertSame(405, $response->getStatusCode());
+            $this->assertSame('GET', $response->getHeaderLine('Allow'));
+        }
+        $this->assertSame('product', (string) $this->runRequest($dispatcher, '/product/detail', 'GET')->getBody());
+        $this->assertSame(404, $this->runRequest($dispatcher, '/product/detail', 'get')->getStatusCode());
+    }
+
     public function testMappingAndFallbackAreFormattedOnlyOnce(): void
     {
         foreach ([true, false] as $mode) {
-            $dispatcher = new class(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode)) extends Dispatcher {
+            $dispatcher = new class(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode, controllerDir: self::DIR)) extends Dispatcher {
                 protected function controllerExecutor(Request $request, Response $response, string $path)
                 {
                     $response->write($path);
@@ -97,7 +129,7 @@ final class DispatcherTest extends TestCase
 
     public function testOnlyNonemptyStringCallbackSelectsController(): void
     {
-        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX));
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: self::DIR));
         foreach ([false, true, '', null, 42, '/index/hello'] as $value) {
             $request = (new Request())->withAttribute('return', $value);
             $request->getUri()->withPath('/stop');
@@ -110,7 +142,7 @@ final class DispatcherTest extends TestCase
     public function testMethodMismatchNeverFallsBackAndHeadUsesActualMethod(): void
     {
         foreach ([true, false] as $global) {
-            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, globalMode: $global));
+            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, globalMode: $global, controllerDir: self::DIR));
             $response = $this->runRequest($dispatcher, '/index/hello');
             $this->assertSame(405, $response->getStatusCode());
             $this->assertSame('POST, PUT', $response->getHeaderLine('Allow'));
@@ -131,7 +163,7 @@ final class DispatcherTest extends TestCase
             }
         };
         $missing = static fn () => 'index/hello';
-        $config = new DispatcherConfig(self::PREFIX, globalMode: true);
+        $config = new DispatcherConfig(self::PREFIX, globalMode: true, controllerDir: self::DIR);
         $config->setRouterNotFoundCallBack($missing)->setMethodNotAllowCallBack([$handler, 'deny']);
         $this->assertSame([$handler, 'deny'], $config->getMethodNotAllowCallBack());
         $this->assertSame($missing, $config->getRouterNotFoundCallBack());
@@ -145,10 +177,10 @@ final class DispatcherTest extends TestCase
 
     public function testDepthAndInvalidCandidates(): void
     {
-        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, maxDepth: 0));
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, maxDepth: 0, controllerDir: self::DIR));
         $this->assertSame('hello', (string) $this->runRequest($dispatcher, '/hello')->getBody());
         $this->assertSame(404, $this->runRequest($dispatcher, '/orderReport/detail')->getStatusCode());
-        $this->assertSame(404, $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX)), '/router')->getStatusCode());
+        $this->assertSame(404, $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: self::DIR)), '/router')->getStatusCode());
         $this->expectException(\InvalidArgumentException::class);
         new DispatcherConfig(maxDepth: -1);
     }
@@ -156,7 +188,7 @@ final class DispatcherTest extends TestCase
     public function testMissingRouterAndExceptionBoundaries(): void
     {
         $this->assertSame(404, $this->runRequest(new Dispatcher(), '*', 'OPTIONS')->getStatusCode());
-        $config = new DispatcherConfig(self::PREFIX);
+        $config = new DispatcherConfig(self::PREFIX, controllerDir: self::DIR);
         $config->setHttpExceptionHandler(static function ($error, $request, $response) {
             $response->withStatus(500)->write($error::class);
             return '/index/hello';
@@ -165,7 +197,7 @@ final class DispatcherTest extends TestCase
         $this->assertSame(RouterError::class, (string) $this->runRequest($dispatcher, '/blank')->getBody());
         $this->assertSame(\RuntimeException::class, (string) $this->runRequest($dispatcher, '/index/exception')->getBody());
         $this->expectExceptionMessage('controller error');
-        $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX)), '/index/exception');
+        $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: self::DIR)), '/index/exception');
     }
 
     public function testInitializationCanRetryAndAppliesConfigBeforeFirstMatch(): void

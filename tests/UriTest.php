@@ -34,7 +34,55 @@ class UriTest extends TestCase
             ->withFragment('top');
 
         $this->assertSame('example.com', $uri->getHost());
-        $this->assertSame('HTTP://user:secret@example.com:8080/resource?page=2#top', (string) $uri);
+        $this->assertSame('http', $uri->getScheme());
+        $this->assertSame('http://user:secret@example.com:8080/resource?page=2#top', (string) $uri);
+    }
+
+    public function testEmptyHostOmitsAuthorityWithoutDiscardingOtherComponents(): void
+    {
+        $uri = (new Uri('/path'))->withPort(80);
+        $this->assertSame('', $uri->getAuthority());
+        $this->assertSame('/path', (string) $uri);
+        $uri->withUserInfo('user', 'pass')->withHost('example.com')->withHost('');
+        $this->assertSame('', $uri->getAuthority());
+        $this->assertSame('/path', (string) $uri);
+        $uri->withHost('0');
+        $this->assertSame('user:pass@0:80', $uri->getAuthority());
+    }
+
+    public function testEmptyUserClearsCredentialsEvenWithAPassword(): void
+    {
+        $uri = new Uri('https://user:pass@example.com/path');
+        $uri->withUserInfo('', 'secret');
+        $this->assertSame('', $uri->getUserInfo());
+        $this->assertSame('https://example.com/path', (string) $uri);
+        $uri->withUserInfo('0', '0');
+        $this->assertSame('0:0@example.com', $uri->getAuthority());
+        $uri->withUserInfo('');
+        $this->assertSame('example.com', $uri->getAuthority());
+    }
+
+    public function testParsedUserInfoMatchesExplicitCredentials(): void
+    {
+        foreach ([
+            [':pass', '', 'pass', ''],
+            ['0:0', '0', '0', '0:0'],
+            ['user', 'user', null, 'user'],
+            ['user:', 'user', '', 'user:'],
+        ] as [$input, $user, $password, $expected]) {
+            $parsed = new Uri("https://{$input}@example.com/path");
+            $built = (new Uri('https://example.com/path'))->withUserInfo($user, $password);
+            $this->assertSame($expected, $parsed->getUserInfo());
+            $this->assertSame((string) $built, (string) $parsed);
+        }
+    }
+
+    public function testHttpsSchemeMatchesConstructorAfterNormalization(): void
+    {
+        $uri = (new Uri('//example.com/report'))->withScheme('HtTpS');
+        $this->assertSame('https', $uri->getScheme());
+        $this->assertSame('https://example.com/report', (string) $uri);
+        $this->assertSame((string) new Uri('HTTPS://example.com/report'), (string) $uri);
     }
 
     public function testRelativeUriUsesExpectedDefaults(): void

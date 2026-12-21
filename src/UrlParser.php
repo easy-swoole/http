@@ -14,18 +14,22 @@ class UrlParser
 
     public static function pathInfo($path)
     {
-        $base = dirname($path);
-        $filename = pathinfo($path, PATHINFO_FILENAME);
-        if ($filename === 'index') {
+        $info = pathinfo($path);
+        if (str_starts_with($info['basename'], '.')) {
+            return $path;
+        }
+
+        $base = $info['dirname'] ?? '/';
+        if ($info['filename'] === 'index') {
             return $base;
         }
-        return rtrim($base, '/') . '/' . $filename;
+        return rtrim($base, '/') . '/' . $info['filename'];
     }
 
     public static function appendQuery(string $url, array $args)
     {
         $uri = new Uri($url);
         parse_str($uri->getQuery(), $query);
-        return (string) $uri->withQuery(http_build_query($args + $query));
+        return (string) $uri->withQuery(http_build_query($args + $query, '', '&'));
     }
 }

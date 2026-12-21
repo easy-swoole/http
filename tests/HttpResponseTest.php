@@ -242,23 +242,26 @@ class HttpResponseTest extends TestCase
             }
         });
         $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Incomplete response write');
         $response->write('abc');
     }
 
     public function testLazyBufferTransfersOnceWithCursorAtEnd(): void
     {
         $response = new Response($native = new FakeSwooleResponse());
-        $response->write('a');
+        $prefix = "字\0";
+        $response->write($prefix);
         $response->write('0');
         $getBody = new \ReflectionMethod(Response::class, 'getInitializedBody');
         $this->assertNull($getBody->invoke($response));
         $body = $response->getBody();
-        $this->assertSame(2, $body->tell());
+        $this->assertSame(strlen($prefix . '0'), $body->tell());
+        $this->assertSame($body, $response->getBody());
         $response->write('c');
         $this->assertTrue($response->__response());
-        $this->assertSame(['a0c'], $native->endedContents);
+        $this->assertSame([$prefix . '0c'], $native->endedContents);
         unset($response);
-        $this->assertSame('a0c', (string) $body);
+        $this->assertSame($prefix . '0c', (string) $body);
     }
 
     public function testBufferedResponseIsTransferredToSwooleResponse(): void
@@ -448,7 +451,7 @@ class HttpResponseTest extends TestCase
     public function testCreateFromFdReportsNativeFailureOutsideServer(): void
     {
         $this->expectException(\RuntimeException::class);
-        @Response::createFromFd(0);
+        Response::createFromFd(0);
     }
 
     public function testReadonlyBodyCanBeReplacedAfterWriteFailure(): void

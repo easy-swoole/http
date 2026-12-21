@@ -1,10 +1,10 @@
 # EasySwoole HTTP 4.x
 
-运行环境为 PHP 8.2+ 和 Swoole 6.2.0+。安装依赖后运行 `vendor/bin/phpunit`。完整的迁移清单和示例见 [4.x RFC](rfc.md)。
+运行环境为 PHP 8.2+ 和 Swoole 6.2.0+。安装依赖后运行 `vendor/bin/phpunit`。接口约定与完整使用示例见 [4.x RFC](rfc.md)。
 
-## 从 3.x 迁移路由
+## 注册路由与初始化分发器
 
-将控制器返回路径的 Forward 逻辑改为显式路由映射。例如原来的 Action 返回 `'/order/index'`，现在直接注册别名。每个请求只分发一次，控制器的返回值会被忽略。
+在 `app/HttpController/Router.php` 注册路由。以下示例假定 Composer 将 `App` 命名空间映射到 `app/`，控制器位于 `app/HttpController/`。每个请求只分发一次，控制器的返回值会被忽略。
 
 ```php
 namespace App\HttpController;
@@ -32,7 +32,15 @@ use EasySwoole\Http\DispatcherConfig;
 use EasySwoole\Http\Request;
 use EasySwoole\Http\Response;
 
-$dispatcher = new Dispatcher(new DispatcherConfig(namespacePrefix: 'App\\HttpController'));
+$dispatcher = new Dispatcher(new DispatcherConfig(
+    namespacePrefix: 'App\\HttpController',
+    controllerDir: __DIR__ . '/app/HttpController',
+));
+$server->on('workerStart', static function ($server, $workerId) use ($dispatcher): void {
+    if (!$server->taskworker) {
+        $dispatcher->initialize();
+    }
+});
 $server->on('request', static function ($incoming, $outgoing) use ($dispatcher): void {
     $request = new Request($incoming);
     $response = new Response($outgoing);
@@ -43,9 +51,13 @@ $server->on('request', static function ($incoming, $outgoing) use ($dispatcher):
 });
 ```
 
-- Router 在首次分发时同步注册。注册期间禁止协程切换和重入，完成后配置只读。需要随 Worker reload 生效的业务类在 Worker 中加载。
+- 使用控制器时，将 `controllerDir` 设为与命名空间对应的 PSR-4 根目录。留空时仍可注册回调路由，控制器路径返回 404。控制器类名忽略 ASCII 大小写，Action 和 FastRoute 路径的大小写规则不变。
+- 目录内的 PHP 文件应按 PSR-4 声明对应的类、接口、Trait 或枚举。配置文件、独立脚本和加载时会执行业务操作的文件应放在目录外，避免查找控制器时触发执行。
+- 可以省略上面的 `workerStart` 回调，首次分发会自动建立文件索引并编译 Router。初始化期间允许协程切换，并发请求等待同一轮完成。禁止重入同一 Dispatcher。失败后下一次独立调用可重试。
+- 初始化成功后索引和配置只读。新增控制器或调整路由后 reload。父进程不应提前初始化或加载需要更新的业务类。
 - `globalMode` 默认关闭，未命中时会尝试默认控制器。示例开启后只允许已注册的路由。方法不匹配默认返回 405 和 Allow。
-- `pathInfoMode` 默认关闭，路由匹配保留扩展名。控制器定位始终去掉最后一个扩展名。原始 URI 保持不变，路径参数通过 `$this->request()->getRouteParam('id')` 读取。
+- `pathInfoMode` 默认关闭。开启后路由匹配与控制器定位共用路径规则，关闭时只有控制器定位执行格式化。末段以点开头时保留完整路径，例如 `/download/.env.local`。其他末段去掉最后一个扩展名，文件名为 `index` 时取上级路径。原始 URI 保持不变，路径参数通过 `$this->request()->getRouteParam('id')` 读取。
+- `withMethod()` 保留方法名大小写。手动构造请求时用 `withMethod('GET')` 匹配 GET 路由。REST 和消息导出也使用原值。
 - FastRoute 可能将 HEAD 匹配到 GET。业务应在执行副作用前处理 HEAD，只设置元数据。
 
 ## 大文件上传

@@ -38,11 +38,6 @@ class UtilityTest extends TestCase
         );
     }
 
-    public function testHeaderItemCanBeSplitAndTrimmed(): void
-    {
-        $this->assertSame(['gzip', 'deflate', 'br'], Utility::headerItemToArray('gzip, deflate,br'));
-    }
-
     public function testAuditDoesNotReconstructHostOrTouchBodyUnlessRequested(): void
     {
         $request = new Request();

@@ -63,7 +63,7 @@ class UploadFile implements UploadedFileInterface
     {
         $this->assertAvailable();
         if ($this->stream === null) {
-            $source = $this->tempName === '' ? false : @fopen($this->tempName, 'rb');
+            $source = $this->tempName === '' ? false : fopen($this->tempName, 'rb');
             if ($source === false) {
                 throw new FileException('Cannot open uploaded file');
             }
@@ -92,7 +92,7 @@ class UploadFile implements UploadedFileInterface
         $this->validateTarget($targetPath);
 
         $temporary = dirname($targetPath) . DIRECTORY_SEPARATOR . '.upload-' . bin2hex(random_bytes(16));
-        $target = @fopen($temporary, 'xb');
+        $target = fopen($temporary, 'xb');
         if ($target === false) {
             throw new FileException('Cannot create temporary file in target directory');
         }
@@ -102,15 +102,19 @@ class UploadFile implements UploadedFileInterface
             $expected = $this->size ?? $stream->getSize();
             $stream->rewind();
             $this->copyStream($stream->getStreamResource(), $target, $expected);
-            if (!@fclose($target)) {
+            if (!fclose($target)) {
                 throw new FileException('Cannot close temporary file');
             }
-            if (!@rename($temporary, $targetPath)) {
+            if (!rename($temporary, $targetPath)) {
                 throw new FileException('Cannot publish uploaded file');
             }
         } catch (\Throwable $error) {
-            $this->discardTemporary($target, $temporary);
-            throw $error;
+            try {
+                $this->discardTemporary($target, $temporary);
+            } finally {
+                // Keep the upload error primary even if cleanup throws.
+                throw $error;
+            }
         }
 
         $this->moved = true;
@@ -125,7 +129,7 @@ class UploadFile implements UploadedFileInterface
                 ? self::COPY_CHUNK_SIZE
                 : min(self::COPY_CHUNK_SIZE, $expected);
 
-            $copied = @stream_copy_to_stream($source, $target, $limit);
+            $copied = stream_copy_to_stream($source, $target, $limit);
             if ($copied === false || ($copied === 0 && !feof($source))) {
                 throw new FileException('Copy failed');
             }
@@ -140,16 +144,19 @@ class UploadFile implements UploadedFileInterface
         if ($expected !== 0) {
             throw new FileException('Incomplete file');
         }
-        if (!feof($source) && (@fread($source, 1) !== '' || !feof($source))) {
+        if (!feof($source) && (fread($source, 1) !== '' || !feof($source))) {
             throw new FileException('Cannot confirm end of file');
         }
     }
 
     private function discardTemporary($target, string $path): void
     {
-        if (is_resource($target)) {
-            @fclose($target);
+        try {
+            if (is_resource($target)) {
+                fclose($target);
+            }
+        } finally {
+            unlink($path);
         }
-        @unlink($path);
     }
 }

@@ -16,6 +16,10 @@ final class Router implements RouterInterface
     {
         self::$registrations++;
         $routes->get('/', '/index/hello');
+        $routes->get('/.well-known', '/index');
+        $routes->addRoute('MiXeD', '/custom', static function (Request $request, Response $response): void {
+            $response->write($request->getMethod());
+        });
         $routes->get('/orders/{id:\d+}', static function (Request $request): string {
             $request->withAttribute('seen', $request->getRouteParam('id'));
             return '/orderReport/detail';

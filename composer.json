@@ -22,7 +22,11 @@
     },
     "autoload": {
         "psr-4": {
-            "EasySwoole\\Http\\": "src/",
+            "EasySwoole\\Http\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
             "EasySwoole\\Http\\Tests\\": "tests/"
         }
     },
