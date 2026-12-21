@@ -33,8 +33,8 @@
 | 响应模式 | 普通 `write()` 在未绑定流时追加到字符串，首次 `getBody()` 才创建流，游标位于已写正文末尾。显式 `withBody()` 即选择缓冲，空流也一样。缓冲、Chunk、文件互斥。`redirect()` 只设置元数据，不改变正文来源。下载文件在 `sendFile()` 调用时检查，只能成功选择一次。业务先确定最终路径，再调用 `sendFile()` |
 | 响应短语 | `Message\Response::getReasonPhrase(): string` 始终返回字符串。重写此方法的子类需同步签名。显式短语随状态码提交 |
 | Chunk 与离线消息 | `setIsChunk(true)` 改用 `enableChunk()`，删除 `setIsChunk(false)` 调用。条件启用改成 `if ($streaming) { $response->enableChunk(); }`。无原生响应时仅构造消息，见第 4.2 节 |
-| 结束与分离 | `end()` 后 `withBody()` 抛 `LogicException`，`detach()` 返回 `null`，加密等转换在写入前完成。`STATUS_REAL_END` 表示提交机会已用完，包含组件准备失败，不能据此认定发送成功。首块应用元数据后禁止分离，分离不迁移待提交内容 |
-| 输出失败 | 缓冲短写或 `sendFile()` 选中不可读文件时抛 `RuntimeException`。Chunk 首块前状态为 204、205、304 时写非空数据抛 `LogicException`。原生发送返回 `false` 时由调用方决定如何处理 |
+| 结束与分离 | `end()` 后 `withBody()` 抛 `LogicException`，`detach()` 返回 `null`，加密等转换在写入前完成。`STATUS_REAL_END` 表示提交机会已用完，包括最终提交阶段准备正文失败和首块 Chunk 应用元数据失败，不能据此认定发送成功。首块应用元数据后禁止分离，分离不迁移待提交内容 |
+| 输出失败 | 已绑定流短写抛 `RuntimeException`，流异常原样传播，均不消耗提交机会。`sendFile()` 指定不可读文件时抛 `RuntimeException`。Chunk 首块前状态为 204、205、304 时写非空数据抛 `LogicException`。原生发送返回 `false` 时由调用方决定如何处理 |
 | 分离接管 | `Response::createFromFd($fd)` 遇到原生创建返回 `false` 时抛 `RuntimeException`。接管方处理创建失败，不依赖构造参数类型错误 |
 | HEAD 请求 | 检查仅注册 GET 的入口和公共响应包装，按第 5.5 节确定业务策略 |
 | 分发配置 | `new Dispatcher($namespacePrefix, $maxDepth)` 改用 `new Dispatcher(new DispatcherConfig(namespacePrefix: $namespacePrefix, maxDepth: $maxDepth))`，也可在首次分发前通过 `getConfig()` 修改。命名空间、深度和异常处理器的 Setter 从 Dispatcher 移到配置对象。`maxDepth` 必须非负 |
@@ -68,7 +68,7 @@
 | Message 的 Header | 按名称忽略大小写匹配，维护字段拼写、值列表和顺序 | 保证字段名和值合法，校验外部输入，决定字段能否重复及其业务含义 |
 | Request | 包装已解析数据，独立持有路由参数，按需创建只读正文流和上传集合，检查一次性绑定 | 负责显式绑定流的可变性、资源管理和内容一致性，以及手动修改原生字段或 URI 的影响 |
 | UploadFile | 按需打开读取流，完整保存一次并在成功后关闭流，清理自行创建的中间文件 | 在请求有效期内保存，预建目录、选择独立目标、协调并发、按需设置文件权限，管理手动提供的源文件 |
-| Response | 约束输出模式，保证元数据先于正文，拒绝提交已知残缺的缓冲，最终提交至多一次 | 负责正文编码、状态码和媒体类型，先完成普通业务再提交响应，自行处理业务异常与流式输出中断，协调手动输出和分离后的接管 |
+| Response | 约束输出模式，保证元数据先于正文，报告缓冲写入失败，最终提交至多一次 | 负责正文编码、状态码和媒体类型，先完成普通业务再提交响应，决定写入失败后如何修复正文或停止提交，处理业务异常与流式输出中断，协调手动输出和分离后的接管 |
 | Dispatcher | 初始化路由、匹配请求、将匹配参数交给当前 Request、为本次分发创建控制器 | 首次分发前确定命名空间，静态初始化时同步完成注册，运行期不修改路由配置 |
 | HEAD | 保留真实请求方法，沿用 FastRoute 匹配与普通响应提交 | 按资源决定处理策略，见第 5.5 节 |
 
@@ -80,7 +80,7 @@
 
 **Swoole 边界。** 请求解析、原生上传临时文件的创建和清理、字段名格式、自动补头、压缩、分块和分帧由扩展处理。组件只适配本次输入，决定允许的输出和调用顺序。不读取全局解析或压缩开关，不根据协议版本或客户端编码偏好模拟原生逻辑，不轮询 `isWritable()` 推测发送进度。出现报文差异时用相同输入和配置直接调用 Swoole 对照。接口选错、传参或次序错误、丢失原生失败结果由组件修复。纯原生可复现的问题记录版本和最小复现，交给上游。
 
-**失败处理。** 组件报告本次操作的结果，原生异常直接传播。原生调用成功不能证明客户端已完整接收。组件不探测断连、不自动重试、不补发错误响应。业务异常由调用方处理，组件不保存响应快照、不回滚或重建输出。
+**失败处理。** 组件报告本次操作的结果，原生异常直接传播。构造响应期间的本地写入失败不消耗提交机会。开始最终提交或向原生响应应用首块元数据后，按第 4.4 节维护提交与锁定状态，避免重复发送。原生调用成功不能证明客户端已完整接收。组件不探测断连、不自动重试、不补发错误响应。业务异常由调用方处理，组件不保存响应快照、不回滚或重建输出。
 
 **边界示例。** `redirect('/login')` 和手动设置重定向状态及 `Location` 都不选择正文模式。再调用 `sendFile('report.pdf')` 时，组件按文件模式处理，不推断业务意图。互相冲突的响应语义由调用方避免。
 
@@ -327,7 +327,7 @@ public function getUploadedFile($name)
 
 **缓冲正文只保留一个来源。** 普通 JSON 响应通常只调用 `write()` 和 `__response()`，直接使用字符串可省去创建内存流、写流和再读回字符串的开销。`getInitializedBody() === null` 时以 `$buffer` 为准，不另设存储模式。首次 `getBody()` 将当前内容写入新的可写 `Message\Stream`，成功后清空 `$buffer`，后续只读写同一流。`withBody()` 成功绑定后直接丢弃旧缓冲，不把旧内容拼进新流。模式互斥仍由 `outputMode` 决定，不能从缓冲长度或流是否存在推断。
 
-**只读流可作为完整响应正文。** 绑定和提交都不要求流可写。若仍需写入，应在首次写入前换成可写流。组件不预查 `isWritable()`，也不自动复制正文。对已绑定流写入失败时，组件无法保证任意流都未写入部分数据，因此统一终止响应，不为只读流单设恢复逻辑。需要回显请求原文时，可用 `$response->write((string) $request->getBody())`，避免共享请求流。
+**只读流可作为完整响应正文。** 绑定和提交都不要求流可写。需要写入时可换成可写流。组件不预查 `isWritable()`，也不自动复制正文。需要回显请求原文时，可用 `$response->write((string) $request->getBody())`，避免共享请求流。
 
 **输出选择示例。** 每行从已绑定原生响应的新实例开始，冲突时只描述该次调用对响应对象的影响。
 
@@ -339,7 +339,7 @@ public function getUploadedFile($name)
 | `write('ABC')` → `getBody()->rewind()` → `write('Z')` | 遵循当前游标，最终为 `ZBC` |
 | `write('ABC')` → `withBody(new Stream('Q'))` | 只提交 `Q`，不创建旧缓冲对应的流 |
 | `withBody(new StringStream('hello'))` → `__response()` | 提交 `hello`，无需写入流 |
-| `withBody(new StringStream('hello'))` → `write('!')` | 提交前写入，进入 `STATUS_REAL_END` 并传播 `RuntimeException`，后续 `__response()` 返回 `false` |
+| `withBody(new StringStream('hello'))` → `write('!')` | 传播 `RuntimeException`，流仍为 `hello`，生命周期保持 `STATUS_NOT_END`。捕获后可用 `withBody(new Stream('world'))` 替换并提交 `world` |
 | `withBody(new StringStream('hello'))` → `__response()` 成功 → `write('!')` | 已提交 `hello`，写入直接返回 `false`，不再访问流 |
 | `withBody(new StringStream('hello'))` → `withBody(new Stream(''))` → `write('world')` → `__response()` | 写入前主动替换流，只提交 `world` |
 | `withBody(new Stream('ABC'))` → `write('Z')` | 此 Stream 初始游标在 0，缓冲内容为 `ZBC`。需要追加时由调用者先定位到末尾 |
@@ -369,7 +369,7 @@ public function getUploadedFile($name)
 | --- | --- |
 | `STATUS_NOT_END`（0） | 可以构造响应，也可以直接最终提交 |
 | `STATUS_LOGICAL_END`（1） | 已调用组件 `end()`，停止构造，只允许最终提交，不再移交 |
-| `STATUS_REAL_END`（2） | 组件已开始最终提交，或因缓冲写入、首块元数据应用失败而终止。后续不允许再提交 |
+| `STATUS_REAL_END`（2） | 组件已开始最终提交，或在首块 Chunk 应用元数据时失败。后续不允许再提交 |
 | `STATUS_RESPONSE_DETACH`（3） | 已成功移交原生响应 |
 
 - `end()` 仅将 0 推进到 1，重复调用不改变状态。结束后 `write()`、`redirect()`、`setCookie()` 返回 `false`，`withBody()`、`sendFile()`、`enableChunk()` 抛 `LogicException`。此时 `detach()` 返回 `null`。
@@ -417,9 +417,11 @@ $response->end();
 | 初始或缓冲 | 允许正文时先取 `$body = $this->getInitializedBody()`，以 `$content = $body === null ? $this->buffer : (string) $body` 准备正文。应用元数据后调用 `end($content)`。不为提交创建流，不在提交后清空正文，以便审计 |
 | 文件 | 允许正文时应用元数据并直接调用原生 `sendfile()`，不重复预检。零字节文件交给扩展。204、205、304 跳过文件发送 |
 | Chunk | `MODE_CHUNK` 先应用元数据，成功后调用无参数 `end()`。`MODE_CHUNK_STARTED` 直接调用无参数 `end()`。不累计长度、不重建分块报文 |
-| 已有流的缓冲写入 | 按 `strlen($data)` 检查实际写入字节数。短写或流写入抛错（含只读流拒绝写入）时，先进入 `STATUS_REAL_END`，再抛 `RuntimeException` 或传播原异常，禁止提交残缺正文 |
+| 已有流的缓冲写入 | `write()` 返回的字节数与 `strlen($data)` 不符时抛 `RuntimeException`，流抛出的异常原样传播。保持 `MODE_BUFFERED` 和 `STATUS_NOT_END`，不回滚流内容或游标 |
 | 元数据应用 | 任一步返回 `false` 或抛错即停止。首次有效 Chunk 应用元数据失败时，先进入 `STATUS_REAL_END`，再返回 `false` 或传播原异常。最终提交时已经处于该状态 |
 | 原生 `write()`、`end()`、`sendfile()` | 直接返回本次调用结果，异常原样传播。组件不追加发送、不自动改状态码、不补调 `end()` |
+
+**缓冲写入失败后的处理。** 流可能已经写入部分数据。调用方捕获异常后，可以修复原流、用 `withBody()` 替换正文或放弃提交。若异常处理器正常返回，服务入口仍可能提交当前正文。组件不会自动丢弃或校验残留内容。
 
 **分块写入与最终提交相互独立。** 元数据锁定后，即使原生 `write()` 返回 `false` 或抛错，也无法据此判断实际发送进度。调用方决定是否继续生产数据。后续显式写入或最终提交仍走正常流程，不重放元数据。`__response()` 的返回值不汇总历次写入结果。
 
@@ -435,7 +437,7 @@ $response->end();
 | --- | --- | --- |
 | 无原生对象 | `new Response()` 写入 `A` 后直接调用 `__response()` | 抛 `LogicException`，未读取正文或消耗提交机会，仍可写入 `B` 并序列化 `AB` |
 | 首次选择下载失败 | `sendFile()` 时文件不存在 | 当场抛 `RuntimeException`，未选择文件模式、未应用元数据，业务可捕获并设置 404 |
-| 缓冲短写 | 绑定自定义流后 `write('ABC')` 实际只写入 2 字节 | 进入 `STATUS_REAL_END` 并抛 `RuntimeException`，捕获后调用 `__response()` 返回 `false`，不发送 `AB` |
+| 缓冲短写 | 自定义流只写入 `AB`，对 `write('ABC')` 返回 2 | 抛 `RuntimeException`。捕获后直接提交可能发送 `AB`。先用 `withBody(new Stream('ABC'))` 替换再提交则发送 `ABC` |
 | 首块元数据失败 | 原生状态设置成功，设置 Header 返回 `false` | 进入 `STATUS_REAL_END`，本次写入返回 `false`，未调用原生 `write()`。再次写入或提交均返回 `false`，不重放状态 |
 | 首块正文失败 | 元数据应用成功，原生 `write('A')` 返回 `false` | 本次返回 `false`，元数据已锁定。若业务继续写 `B`，只调用原生 `write('B')` |
 | 分块中途失败 | 第二块返回 `false`，业务停止生产数据，随后调用 `__response()` | 正常调用一次原生 `end()`。若返回 `true`，仅表示本次结束调用成功 |
@@ -915,10 +917,10 @@ Set-Cookie: b=2
 | 上传 | 未访问时不创建上传集合，按键与完整读取共用结果，显式空集合阻止原生加载。两种结构仅转换元数据，跳过未选文件，保留原键、零字节文件和其他错误项。校验目标并独占创建中间文件后才取源流。新建和替换均不指定权限，业务可在保存成功后自行设置。替换前失败保留旧目标，源有效时可从头重试。部分读取后可完整保存一次，成功后关闭读取流，禁止再取流或移动。验证零字节、短源、超长源、整块边界和未知长度。写满已知长度仍未确认 EOF 时只请求 1 字节。单次原生复制不超过 1 MiB，复制失败或无进展时终止并清理，分块复制的内存占用不随文件大小线性增长 |
 | 源文件生命周期 | 释放 UploadFile 不主动关闭外部仍持有的流，移动成功后立即关闭。调用方提前关闭或分离源流后再保存，组件只清理已创建的中间文件，传播原异常，不重开源流。组件不删除源文件。Swoole 释放原生 Request 时清理登记的临时路径，持久化目标保持完整。手动提供的源路径由调用方清理 |
 | 业务与响应 | 普通响应只提交一次。`withStatus(202, 'Queued')` 在 HTTP/1.1 下提交 `202 Queued`。业务异常不自动清空正文、重置元数据或触发第二次提交。流式输出中断不自动构造错误响应 |
-| 响应缓冲 | 普通写入、仅导出头和提交均不创建流。首次取流保留完整正文并定位到末尾，后续遵从流游标。显式换流替换已有字符串。只读流可直接提交或在写入前替换。提交前写入只读流会抛错并终止响应，提交后写入直接返回 `false`。提交后仍能导出正文。创建流失败时原缓冲仍可用 |
-| 输出 | `write()` 不识别业务格式。正文模式互斥，重定向只修改元数据。文件仅允许成功选择一次，再选抛 `LogicException`。首次路径检查失败可修正后再选。缺少原生对象时不读取正文或消耗提交机会。加密在写入前完成，逻辑结束后禁止换流和分离。短写和首块元数据失败均进入 `STATUS_REAL_END`，不提交残缺内容，分离不迁移未提交内容，接管失败不恢复旧响应 |
+| 响应缓冲 | 普通写入、仅导出头和提交均不创建流。首次取流保留完整正文并定位到末尾，后续遵从流游标。显式换流替换已有字符串。只读流可直接提交。提交前写入只读流或发生短写均抛错，保留缓冲模式和提交机会。捕获后替换正文可只提交新内容。提交后写入直接返回 `false`，仍能导出正文 |
+| 输出 | `write()` 不识别业务格式。正文模式互斥，重定向只修改元数据。文件仅允许成功选择一次，再选抛 `LogicException`。首次路径检查失败可修正后再选。缺少原生对象时不读取正文或消耗提交机会。加密在写入前完成，逻辑结束后禁止换流和分离。分离不迁移未提交内容，接管失败不恢复旧响应 |
 | 分离接管 | 分开验证创建失败与创建成功后发送失败。原生 `create()` 返回 `false` 时组件抛 `RuntimeException`，原生创建成功后 `end()` 返回 `false` 时提交结果为 `false`。触发条件见第 8 节 |
-| Chunk | 单向启用，首次有效块应用完元数据即锁定。原生写入失败不重放，后续写入仍可调用，最终提交独立返回结果。首块前 204、205、304 下写非空数据抛 `LogicException`，不锁定元数据 |
+| Chunk | 单向启用，首次有效块应用元数据失败进入 `STATUS_REAL_END`，不写正文，禁止再次提交。应用成功即锁定。原生写入失败不重放，后续写入仍可调用，最终提交独立返回结果。首块前 204、205、304 下写非空数据抛 `LogicException`，不锁定元数据 |
 | HTTP 报文 | 组件按状态码抑制 204、205、304 正文。第 5.5 节示例中，已授权和未授权的 HEAD 请求都不执行 GET Action，均无正文。按业务约定正确处理后，同一连接的下一条响应可独立解析 |
 | 路由匹配 | 每个 Request 只分发一次。初始化失败直接传播，后续独立请求可重试，成功后复用。无 Router 按未命中处理。组件保留编译后的匹配器，不保留注册期 Collector。命中后先将路由参数交给 Request，路由回调及其选中的控制器读取相同的值。无参数时返回空数组，独立请求之间互不影响。默认关闭 `pathInfoMode`，保留末段点号和 `index`。两种模式在 FastRoute 中可匹配不同路径，空路径均匹配 `/` |
 | 配置与 reload | 构造参数、`getConfig()` 和静态注册共享配置。首个请求也使用注册完成后的策略。父进程未加载业务类时，新 Worker 首次分发重新发现并编译路由 |
@@ -1428,7 +1430,7 @@ final class Response extends Message\Response
 | `__response()` | 取得原生引用后消耗提交机会。按第 4.4 节选择原生 `end()`、`end($content)` 或 `sendfile()`。已开始的 Chunk 跳过 `applyHeaders()` |
 | `detach()` | 仅在未结束且首块元数据尚未应用时调用 `requireNative()` 并尝试分离，成功后移交 |
 
-**普通缓冲。** `write()` 已完成生命周期、空串和输出模式检查。`writeBuffer()` 只处理非空数据。首次取流时向空流写入现有字符串，写入后游标自然位于末尾。若转换失败，临时流不绑定，原字符串仍然完整。向已绑定流写入失败则可能已改变流内容，须按第 4.4 节禁止继续提交。
+**普通缓冲。** `write()` 已完成生命周期、空串和输出模式检查。`writeBuffer()` 只处理非空数据，对已绑定的流检查写入字节数，不捕获异常或修改生命周期。`createBody()` 使用组件新建的 `php://memory` 流，直接写入已有字符串，游标自然位于末尾。写入返回后才清空 `$buffer`，构造或写入抛错时原字符串仍在。
 
 ```php
 private function writeBuffer(string $data): bool
@@ -1440,13 +1442,8 @@ private function writeBuffer(string $data): bool
         return true;
     }
 
-    try {
-        if ($body->write($data) !== strlen($data)) {
-            throw new \RuntimeException('Incomplete response write');
-        }
-    } catch (\Throwable $error) {
-        $this->lifecycle = self::STATUS_REAL_END;
-        throw $error;
+    if ($body->write($data) !== strlen($data)) {
+        throw new \RuntimeException('Incomplete response write');
     }
     return true;
 }
@@ -1455,9 +1452,7 @@ protected function createBody(): StreamInterface
 {
     $body = new Message\Stream('');
     if ($this->buffer !== '') {
-        if ($body->write($this->buffer) !== strlen($this->buffer)) {
-            throw new \RuntimeException('Incomplete buffer transfer');
-        }
+        $body->write($this->buffer);
         $this->buffer = '';
     }
     return $body;
