@@ -1,0 +1,1636 @@
+# EasySwoole HTTP 4.0 重构提案
+
+**状态为设计审查中。** 目标分支 `4.x`，首个正式版本计划为 `4.0.0`。兼容性对照版本为 `3.2.2`（`5d5b9fd`），本次审查基于 `4.x` 的 `43f5acf` 及本地工作区。本文定义目标行为、职责边界和验收目标。第 8 节仅保留影响设计取舍的依据与限制。
+
+## 1. 发布范围与迁移
+
+### 1.1 版本和接口
+
+- `3.x` 按已发布行为维护，按需修复缺陷。`4.x` 集中完成重构，不引入旧行为开关、版本探测、双轨实现或新增运行时依赖。
+- [composer.json](composer.json) 的目标为 PHP `>=8.2`、Swoole `>=6.2.0`，`psr/http-message` `^1.1`、FastRoute `^1.3`。HTTP/1.1 做真实报文验收，HTTP/2 沿用扩展能力，不主动禁用、降级或修补原生差异。
+- 除第 1.2 节列出的 4.x 接口变更外，保持业务公开方法的名称、可见性、参数名和顺序、类型、默认值、链式调用、返回约定和常量。保留可变消息对象、命名参数、生命周期钩子及可继承类的 protected 扩展点。
+- 具体 [Request](src/Request.php) 和 [Response](src/Response.php) 定为 `final`。自有私有方法及不受父类约束的 protected 方法可合并或删除，跨组件协作仅按需增加 `@internal` 入口。保留 [Message](src/Message/Message.php) 的 `createBody()` 和 `getInitializedBody()` 扩展点。Controller、REST 和 Dispatcher 继续可继承。
+
+**接口示例。** 控制器内部仍可使用命名参数 `writeJson(statusCode: 201, result: ['id' => 7])`。原来通过 `class MyResponse extends Response` 扩展的代码需改用组合，具体 Response 已设计为 `final`。
+
+### 1.2 从 3.2.2 升级
+
+| 变更 | 业务检查项 |
+| --- | --- |
+| 运行环境与继承 | PHP 低于 8.2 或 Swoole 低于 6.2.0 的项目需先升级环境，组件不分支适配旧扩展。具体 Request、Response 的外部子类会无法加载 |
+| PSR 接口 | 将 `psr/http-message` 升至 `^1.1`，检查锁定 1.0.x 的依赖。Stream 直接继承 SplStream 的带类型方法，见第 8 节 |
+| 无参请求 | `new Request()` 默认方法由 `null` 改为 `GET`，不补 Host。其他方法用 `withMethod()` 显式指定 |
+| Request Body | 首次读取或显式绑定成功后不能换流。中间件保留原文，转换结果放入请求属性或 Context。原生正文读取返回 `false` 时抛出 `RuntimeException` |
+| 表单与参数 | `getRequestParam()` 不再将对象转成数组。表单按键查询与合并使用数组或 `null`，POST 优先于 GET，路由参数不参与合并 |
+| 路由参数 | 移除 `AbstractRouter::parseParams()`、四种 `PARSE_PARAMS_*` 模式和 `PARSE_PARAMS_CONTEXT_KEY`。删除注入配置，将原先从 GET、POST 或协程 Context 读取路径变量的代码改为 `$request->getRouteParam($name)` 或 `$request->getRouteParams()`。不需要参数时无需配置 |
+| URI 与 Host | 相对引用保留空路径，缺少 Host 时不补本机地址。原生 Host 的显式端口统一为整数。检查严格类型比较、依赖默认绝对 URL 或默认 `/` 的逻辑 |
+| 查询参数 | `UrlParser::appendQuery()` 保留相对引用，不再自动补 `http://127.0.0.1`。需要绝对地址时传入完整 URL |
+| 上传文件 | 首次访问上传集合时才转换原生元数据。跳过未选择的文件，保留原键和原生提供的其他上传错误。保存前检查 `getError()`。`moveTo()` 拒绝目标文件本身为符号链接。直接构造 UploadFile 时使用整数错误码，大小用非负整数或 `null` |
+| 上传保存 | 预建目标父目录。`moveTo()` 成功后不能再通过该对象取流或移动。组件不删除源文件，原生临时路径由 Swoole 清理，手动构造的源由调用方管理。与 PSR-7 的差异见第 3.5 节 |
+| 上传目标 | 组件不指定文件权限，也不继承旧文件权限。需要特定权限时，业务在 `moveTo()` 成功后自行设置。只读目标也可能被替换 |
+| 上传异常 | 无效路径参数抛 `InvalidArgumentException`。`FileException` 改为直接继承 `RuntimeException`，原先仅捕获组件基类异常的代码需调整 |
+| 响应模式 | 显式 `withBody()` 即选择缓冲，空流也一样。缓冲、Chunk、文件互斥。`redirect()` 只设置元数据，不改变正文来源。下载文件在 `sendFile()` 调用时检查，只能成功选择一次。业务先确定最终路径，再调用 `sendFile()` |
+| Chunk 与离线消息 | `setIsChunk(true)` 改用 `enableChunk()`，删除 `setIsChunk(false)` 调用。条件启用改成 `if ($streaming) { $response->enableChunk(); }`。无原生响应时仅构造消息，见第 4.2 节 |
+| 结束与分离 | `end()` 后 `withBody()` 抛 `LogicException`，`detach()` 返回 `null`，加密等转换在写入前完成。`STATUS_REAL_END` 表示提交机会已用完，包含组件准备失败，不能据此认定发送成功。首块应用元数据后禁止分离，分离不迁移待提交内容 |
+| 输出失败 | 缓冲短写或 `sendFile()` 选中不可读文件时抛 `RuntimeException`。Chunk 首块前状态为 204、205、304 时写非空数据抛 `LogicException`。原生发送返回 `false` 时由调用方决定如何处理 |
+| 分离接管 | `Response::createFromFd($fd)` 遇到原生创建返回 `false` 时抛 `RuntimeException`。接管方处理创建失败，不依赖构造参数类型错误 |
+| HEAD 请求 | 业务在入口、显式路由或控制器中决定是否接受 HEAD、要执行的逻辑和返回的元数据。检查 GET 回退、异常处理及正文包装是否会输出正文，见第 2 节 |
+| 分发配置 | `new Dispatcher($namespacePrefix, $maxDepth)` 改用 `new Dispatcher(new DispatcherConfig([...]))`，也可在首次分发前通过 `getConfig()` 修改。命名空间、深度和异常处理器的 Setter 从 Dispatcher 移到配置对象 |
+| Router 注册接口 | 业务类从继承 `AbstractRouter` 改为实现 `RouterInterface`。静态 `initialize(RouteCollector $routes, DispatcherConfig $config): void` 通过参数注册路由、设置模式和回调。移除 `enableFakeRouter()`、`setOnRouterCreate()`、`getRouteCollector()` 和实例匹配入口 |
+| Router 初始化 | `initRouter()` 改为 private，删除外部预热和重写入口。由首次 `dispatch()` 触发。需要随 Worker reload 更新的注册代码放在业务 Router 文件中，见第 5.2 节 |
+| 路由与路径 | `pathInfoMode` 默认改为关闭。原先依赖去后缀或去末段 `index` 匹配的路由，在 `initialize()` 中调用 `$config->setPathInfoMode(true)`。控制器定位仍始终格式化路径，原 URI 保持不变 |
+| 路由处理器 | FastRoute 的字符串处理器始终表示控制器路径。要执行函数，传入闭包等非字符串 callable。原先依赖 `true` 或 `null` 自动回退的业务须显式返回目标路径 |
+| 专用回调 | `setRouterNotFoundCallBack()` 增加 `callable` 约束。无需处理时省略注册，固定错误页改用返回路径的回调。`DispatcherConfig` 的三个专用 Setter 原样保存 callable，Getter 原样返回 |
+| 分发异常 | Router 初始化失败直接传播。请求处理阶段未注册 `setHttpExceptionHandler()` 时，默认 `Dispatcher::onException()` 原样抛出异常，不再设置 500 或输出堆栈。需要自定义错误响应时显式注册处理器 |
+| 路由未命中 | 方法不匹配默认按 FastRoute 列表生成 `Allow`，不自动补 HEAD，返回 405，不回退同名控制器。开启 `globalMode` 时，路径未命中默认返回 404，未定义 Router 也遵循同一规则。已配置对应回调时由回调负责处理，见第 5.1 节。方法不匹配回调增加第三个参数 `array $allowedMethods`。仅允许注册路径时启用 `globalMode` 并检查自定义回调 |
+| Controller | 移除控制器 Forward。只返回路径的 Action 可能得到空响应。保留 Router 路径映射。路径段 `0` 不再当作空，公开生命周期钩子不再作为 Action。默认入口与路由映射找不到有效控制器时统一返回 404。定位不再忽略 Action 之后的路径段，动态参数须显式注册路由 |
+| 控制器参数 | `__hook()` 改为无参，移除 Action 和 `onRequest()` 的额外参数数组。Action 不声明必填参数，`onRequest()` 只接收方法名。路径变量从 Request 读取，业务数据通过请求属性或当前协程 Context 传递 |
+| 缺失 Action 与 REST | 默认 `actionNotFound()` 只设置 404，不再写入包含类名和方法名的 JSON。需要错误正文时重写该钩子。移除 REST 的占位 `index()`，直接调用或通过 `parent::index()` 进入缺失处理的代码改为显式调用 `actionNotFound('index')` |
+| XML 与多值头 | `xml()` 每次重新解析，复用结果请保存局部变量。`getHeaderLine()` 改用逗号和空格拼接，依赖分号拆分的代码改用 `getHeader()` |
+| 消息文本 | 移除 Request 和 Response 的 `__toString()`。改用 `Utility::toString($message)`，仅记录首行与头时传 `withBody: false`。所有多值头逐值分行，缺失 Host 不补。上传正文可能包含文件字节或临时路径 |
+| 响应 Cookie | 删除 `Message\Response` 的 `withAddedCookie()` 和 `getCookies()`。具体响应使用 `setCookie(): bool`，返回值只表示字段是否成功追加，已编码的值用 `withAddedHeader('Set-Cookie', $line)`，读取和移除统一用 `getHeader()`、`withoutHeader()` |
+| 消息流 | 移除 `Message::closeBody()`。消息释放时不主动关闭 Body。自定义流和外部长期持有的资源由调用方管理 |
+| 输出审计 | 通过 `getSendFile()` 和 `isChunk()` 查看输出选择，提交结果单独记录 |
+
+**迁移示例。** 旧项目在创建回调注册 `GET /orders`，由 `/order/index` 处理。升级后把这条规则放进第 5.2 节的 `Router::initialize()`。若旧 Action 只返回 `'/order/index'`，还需将别名改成路由映射，单独返回字符串不会再执行第二个控制器。
+
+发布前同步 [README](README.md) 的上传索引、流所有权和正文读取说明，提供控制器路径迁移示例。
+
+## 2. 责任边界
+
+| 对象 | 组件负责 | 调用方负责 |
+| --- | --- | --- |
+| Request | 包装已解析数据，独立持有路由参数，按需创建正文流和上传集合，检查绑定 | 手动修改原生字段、可变 URI 或正文后的一致性 |
+| UploadFile | 按需打开并关闭读取流，完整保存一次，清理自行创建的中间文件 | 在请求有效期内保存，预建目录、选择独立目标、协调并发、按需设置文件权限，管理手动提供的源文件 |
+| Response | 约束输出模式，保证元数据先于正文，拒绝提交已知残缺的缓冲，最终提交至多一次 | 负责正文编码、状态码和媒体类型，先完成普通业务再提交响应，自行处理业务异常与流式输出中断，协调手动输出和分离后的接管 |
+| Dispatcher | 初始化路由、匹配请求、将匹配参数交给当前 Request、为本次分发创建控制器 | 首次分发前确定命名空间，静态初始化时同步完成注册，运行期不修改路由配置 |
+| HEAD | Request 保留真实方法，路由匹配交给 FastRoute，Response 按显式调用输出 | 决定是否接受 HEAD、是否复用 GET 逻辑、返回哪些元数据，保证所有出口无正文 |
+
+**流的生命周期。** Message 只持有 Body 引用。替换或释放消息时不主动关闭流，也不在析构期间调用 `getBody()`。默认 Stream 由 SplStream 在自身析构时关闭。若 `$body = $request->getBody()` 后释放 Request，外部引用仍可使该流保持存活。自定义流的清理由其实现和调用方约定。UploadFile 的一次性保存规则见第 3.5 节。不支持 `$response->withBody($request->getBody())`、把上传流交给 Response 或多个对象共享底层资源。读写和字符串转换遵循流本身的游标语义。组件不跟踪共享关系或外部关闭，不恢复游标，也不强制追加。
+
+**跨协程使用。** Request、Response、UploadFile 和 Stream 不保证并发修改安全。业务跨协程共享时负责操作顺序、资源有效期和收尾。例如多个子协程生成下载内容时，可用 Channel 汇总，由一个协程按序写入并在完成后提交响应。组件不跟踪协程身份，不为首次写入或文件保存加锁。
+
+**底层操作。** 获取引用不选择输出模式。直接修改 Body、原生 Header、原生发送或分离都不回写组件状态。调用方自行协调后续动作。组件不根据 `Location`、3xx 或流内容推断用户调用过哪个方法。例如手动设置 `Location` 再 `sendFile()` 由业务负责，不触发重定向检测。
+
+**Swoole 边界。** 请求解析、原生上传临时文件的创建和清理、字段名格式、自动补头、压缩、分块和分帧由扩展处理。组件只适配本次输入，决定允许的输出和调用顺序。不读取全局解析或压缩开关，不根据协议版本或客户端编码偏好模拟原生逻辑，不轮询 `isWritable()` 推测发送进度。出现报文差异时用相同输入和配置直接调用 Swoole 对照。接口选错、传参或次序错误、丢失原生失败结果由组件修复。纯原生可复现的问题记录版本和最小复现，交给上游。
+
+**失败处理。** 组件报告本次操作的结果，原生异常直接传播。原生调用成功不能证明客户端已完整接收。组件不探测断连、不自动重试、不补发错误响应。业务异常由调用方处理，组件不保存响应快照、不回滚或重建输出。
+
+**HEAD 的责任边界。** 按 [RFC 9110 §9.3.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2)，HEAD 响应不得包含正文。业务应在副作用发生前决定是否执行查询、计数、文件生成等操作。支持 HEAD 时应尽量提供对应 GET 的元数据，无法确定长度时可省略显式长度。若资源拒绝 HEAD 并返回 405，应给出该资源实际允许的方法。
+
+正常响应、未命中、异常处理及分离接管都须遵守无正文约定。业务只设置状态、Header 等元数据，不写正文、不发送文件。Response 不持有请求方法，不为 HEAD 过滤缓冲正文、模拟 Chunk 锁定或补文件类型。Swoole 负责实际报文发送，**不能假设它会丢弃业务传入的正文**。原生验证见第 8 节。
+
+**边界示例。** `redirect('/login')` 和手动设置重定向状态及 `Location` 都不选择正文模式。再调用 `sendFile('report.pdf')` 时，组件按文件模式处理，不推断业务意图。互相冲突的响应语义由调用方避免。
+
+## 3. Request、URI 和上传
+
+### 3.1 初始化与表单
+
+1. 具体 `new Request()` 直接调用 `parent::__construct()` 并返回，沿用默认 GET。传入原生请求时按实际方法、Header、URI、协议及 server 调用父构造方法一次。两条路径都保留 Body 延迟加载。`Message\Request` 在构造时使用传入的 URI 或创建空 URI，`getUri()` 直接返回该实例。
+2. 遍历 `$request->header ?? []`，直接用 `$headers[$name] = (array) $value`。沿用原生小写键及值顺序，不二次小写、不合并不同拼写或按逗号拆值。通用 Message 仍按原键查询。Cookie、GET、POST 和 files 缺省为空数组，不回写原生对象。 `getCookieParams()` 只读取原生 `cookie` 集合，消息头只来自 `header`。两者不互相推导，见第 6.3 节。
+3. 方法、协议、路径和查询串分别来自 `request_method`、`server_protocol`、`path_info`、`query_string`。不重复解码，不从查询串重建 GET。具体路径规则见第 5 节。
+
+**无参示例。** `new Request()` 的方法为 `GET`，URI 路径为 `''`，请求目标为 `/`，没有 Host。Header、Cookie、查询、表单、server 和上传集合均为 `[]`。请求文本首行为 `GET / HTTP/1.1`。原生 `POST /orders` 仍按 POST 分发。
+
+[ServerRequest](src/Message/ServerRequest.php) 的 `addQueryParams()` 与 `addParsedBody()` 仅修改各自集合。数组用 `+` 保留数字键，新值优先。表单使用 `$data + ($this->parsedBody ?? [])`，只将整个表单的 `null` 当作空数组。 `getRequestParam(...$key)` 也由 ServerRequest 实现，只合并表单和查询参数，具体 Request 继承该方法。
+
+`withParsedBody()` 保存原值，无参 `getParsedBody()` 原样返回。`getParsedBody($name)`、`getRequestParam()` 和 `addParsedBody()`只接受数组或 `null` 作为表单来源。传入 DTO 后再使用这些快捷操作属于调用错误。移除 `get_object_vars()`，不为对象添加类型分支或统一包装异常。业务对象通过 Attribute 或 Context 传递，JSON、XML 不写入表单。
+
+**参数来源。** 具体 Request 使用私有数组 `$routeParams` 保存 FastRoute 路径变量，默认 `[]`。`getRouteParams()` 返回整个数组，`getRouteParam($name, $default)` 只查该数组，缺失时返回默认值（省略时为 `null`）。`getRequestParam()` 只合并 POST 与 GET，无参返回并集，单键返回值，多键返回按键组织的数组。POST 中显式的 `null` 也覆盖同名 GET 值。
+
+**同名参数示例。** 请求为 `POST /user/100?id=9&lang=zh`，路由为 `/user/{id}`，表单为 `id=200&name=Li`。下表的数字均为字符串。
+
+| 调用 | 结果 |
+| --- | --- |
+| `getRouteParams()` | `['id' => '100']` |
+| `getRouteParam('id')` | `'100'` |
+| `getQueryParam('id')` | `'9'` |
+| `getParsedBody('id')` | `'200'` |
+| `getRequestParam('id')` | `'200'` |
+| `getRequestParam()` | `['id' => '200', 'name' => 'Li', 'lang' => 'zh']` |
+| `getRouteParam('lang', 'en')` | `'en'`，不回退查询串中的 `zh` |
+
+若业务将表单中的 `id` 改成 `null`，`getRequestParam('id')` 返回 `null`，路径与查询参数仍分别为 `'100'` 和 `'9'`。
+
+业务需要将路径变量另存至 Context 或主动合并到其他集合时，自行调用相应 API。组件不维护副本或同步关系。
+
+### 3.2 正文只绑定一次
+
+[Request::createBody()](src/Request.php) 改用 [`$content = $this->request?->getContent() ?? ''`](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_request.cc#L896-L911)，严格区分 `false` 和空字符串。只在首次需要创建流时调用，不通过 fd、方法或长度头推断正文。
+
+**multipart 的正文边界。** 未显式绑定 Body 时，组件只使用 Swoole 提供的正文。普通上传可能包含全部文件字节。HTTP/1.1 启用 `upload_max_filesize` 且请求头与声明正文总长度超过 `package_max_length` 时，扩展可提前落盘并改写 multipart，正文可能包含临时路径。此时 `Content-Length` 仍可能是客户端声明值。组件不据此截断或补齐数据，不读取临时文件重建原文。业务通过 `getUploadedFiles()` 获取附件，阈值对照见第 8 节。
+
+- `getBody()` 继续使用 `??=`。原生返回 `false` 时抛 `RuntimeException`，不缓存失败，下次显式访问可重新读取。空串及 `'0'` 均有效。没有原生对象时首次读取创建空流。
+- 具体 Request 按原签名重写 `withBody()`，只比较 `getInitializedBody()` 与传入实例。已有不同实例时抛 `LogicException`，相同实例幂等。首次显式绑定后不读取原生正文。不新增标记，不探测流大小。
+- 中间件读取后解密或转换，使用 `$request->withAttribute('decryptedBody', $plainJson)` 或当前协程的 Context 传递结果。Controller 的 JSON 和 XML 解析继续读取原绑定流。查看元数据、读取路由参数及析构均不加载正文。`Utility::toString($request)` 默认会读取正文，大文件请求应避免此操作。
+
+| 场景 | 操作顺序 | 预期结果 |
+| --- | --- | --- |
+| 上传附件 | 读取表单、`getUploadedFiles()`，随后析构 | 组件调用原生 `getContent()` 0 次 |
+| 原文签名 | 原文为 `{"id":7}`，中间件和控制器各调用一次 `getBody()` | 成功读取原生正文 1 次，两次取得同一流实例 |
+| 显式绑定 | 首次绑定流 A，再次绑定 A，然后绑定流 B | 前两次成功，第三次抛 `LogicException`，仍持有 A，未读取原生正文 |
+| 首次读取失败 | 原生返回 `false`，下一次显式读取返回 `'0'` | 首次抛 `RuntimeException`，第二次绑定内容为 `'0'` 的流 |
+
+### 3.3 Host 与相对 URI
+
+- 原生 Host 取 `host` 值数组的实际首项，空数组按缺失处理。缺失或为空时 URI 的主机和方案留空、端口为 `null`，不借用 `server_port` 或 `127.0.0.1`。监听端口仍可从 server 参数取得。有 Host 时沿用现有 HTTP 方案，不猜测代理或 TLS 配置。
+- `parseHost()` 仅在方括号 IPv6 的右括号之后或普通主机唯一的冒号处分离端口。空、非十进制或大于 65535 的端口返回 `null`。有效值转为整数，保留显式端口 0。无方括号且包含多个冒号时不猜端口。
+- `withUri()` 保留已有 Host 的字段名拼写。新 URI 无主机时不覆盖 Host。新 URI 有主机时，仅当 `preserveHost=true` 且原 Host 首项非空时保留原值，否则按新主机和端口更新。首项按数组顺序取得，不假定下标为 0。构造对外绝对地址时由业务提供真实来源。
+
+**保留空路径。** [Uri](src/Message/Uri.php) 的字符串分量缺省为 `''`，端口缺省为 `null`。`new Uri()` 和解析缺少路径的引用均保留空路径。`?page=2` 和 `#tab` 转为字符串时保留原样，`appendQuery()` 只合并查询参数。
+
+**合并查询参数。** [UrlParser::appendQuery()](src/UrlParser.php) 沿用新参数优先的合并顺序。相对引用保持相对，只有输入包含主机时才保留主机。
+
+| 输入 | 新参数 | 结果 |
+| --- | --- | --- |
+| `/items?a=1` | `['b' => 2]` | `/items?b=2&a=1` |
+| `?a=1` | `['b' => 2]` | `?b=2&a=1` |
+| `https://example.com/items?a=1` | `['b' => 2]` | `https://example.com/items?b=2&a=1` |
+| `/items?a=1` | `['a' => 2]` | `/items?a=2` |
+
+**拼接地址。** `getAuthority()` 用严格的空串判断保留用户名 `'0'`。`Uri::__toString()` 只调整局部路径。`getAuthority()` 非空且路径非空时，若路径没有前导 `/`，就在两者之间补一个 `/`。例如给 `reports/p1` 设置 `https` 和 `example.com` 后得到 `https://example.com/reports/p1`，`getPath()` 仍返回 `reports/p1`。`getAuthority()` 为空时，路径开头的多个 `/` 在输出时收为一个，避免被解释为主机。`//cdn.example/path` 自带主机，保留原样。参见 [RFC 3986 §5.4.1](https://www.rfc-editor.org/rfc/rfc3986.html#section-5.4.1) 和 [PSR-7 UriInterface](https://www.php-fig.org/psr/psr-7/)。
+
+**普通 HTTP 路径。** [Dispatcher](src/Dispatcher.php) 取分发入口和 [Message\Request](src/Message/Request.php) 推导请求目标时共用一个内部路径处理方法。只读 `getPath()`，不改写 URI，不解析查询串或片段。显式目标和 `OPTIONS *` 分别见第 6.3 节和第 5.3 节。
+
+| URI 路径 | 普通 HTTP 路径 |
+| --- | --- |
+| `null` 或 `''` | `/` |
+| `reports/p1`、`'0'` | `/reports/p1`、`/0`，仅补缺少的前导斜杠 |
+| `/orders`、`//orders`、`/a//b` | 原样保留为入口路径。匹配与控制器定位分别按第 5.3 节处理 |
+
+本轮面向源站请求。代理使用的绝对形式请求目标不在自动转换范围内。组件不依据 `path_info` 中的 `://` 猜测地址类型，也不二次解析原始请求行。
+
+| 输入 | 预期 URI 或 Header |
+| --- | --- |
+| 无 Host，监听端口 9501，路径 `/items` | URI 为 `/items`，主机为空，端口为 `null` |
+| Host 为 `[::1]:8080`，路径 `/items` | 主机为 `[::1]`，端口为整数 `8080`，URI 为 `http://[::1]:8080/items` |
+| 已有 `host: old.example`，新 URI 为 `https://new.example:8443/x` | `preserveHost=true` 保留原头，传 `false` 得到 `host: new.example:8443`。两者的 URI 均更新 |
+
+### 3.4 首次访问时转换上传集合
+
+[ServerRequest](src/Message/ServerRequest.php) 用 `private ?array $uploadedFiles = null` 区分尚未加载和已加载的空集合。构造 Request 时不遍历原生 files。两个读取入口共用同一份结果。
+
+```php
+public function getUploadedFiles()
+{
+    return $this->uploadedFiles ??= $this->createUploadedFiles();
+}
+
+public function getUploadedFile($name)
+{
+    return $this->getUploadedFiles()[$name] ?? null;
+}
+```
+
+基类的 `protected function createUploadedFiles(): array` 返回 `[]`。具体 Request 重写该方法，调用 `normalizeFiles($this->request?->files ?? [])`。首次访问任一键时转换整棵元数据树，后续读取复用同一批 UploadFile，不分字段缓存，不打开文件、不读取请求正文。显式 `withUploadedFiles($files)` 直接替换集合，允许多次设置，传入 `[]` 也不会回读原生数据。
+
+**鉴权示例。** 请求带有 500 个附件，鉴权失败后直接返回 401，组件不创建 UploadFile。Swoole 在请求回调前完成的表单解析和临时文件写入仍然发生。若先设置 `withUploadedFiles([])`，即使原生包含附件，按键读取也返回 `null`。
+
+| 配置 | 原生临时文件名示例 | 组件访问方式 |
+| --- | --- | --- |
+| `http_parse_files=false` | `$files['orders'][1]['contract']['tmp_name']` | `$request->getUploadedFile('orders')[1]['contract']` |
+| `http_parse_files=true` | `$files['orders']['tmp_name'][1]['contract']` | 同上 |
+
+每个顶层字段只判断一次结构。若 `tmp_name` 和 `error` 都是数组，沿同一条键路径检查叶子，分别为字符串和整数时按元数据列处理。这可以区分列结构与业务字段恰好同名的情况。按列存储时，每次只组合当前子项，随后与默认结构共用递归和文件构造逻辑。保留有效文件的错误状态和大小信息，不猜测缺失列、不重建原始表单。
+
+**只访问元数据。** 构造上传集合、读取原生提供的大小或错误码时，不调用 `is_file()`、`is_readable()`、`filesize()` 或 `fopen()`。例如收到 100 个附件，仅列出文件名与声明大小时，组件打开文件 0 次。临时文件是否仍可读取由实际访问时的 `getStream()` 或 `moveTo()` 确认。
+
+**按错误码区分上传结果。** 两种结构使用相同的叶子处理规则。
+
+| 原生结果 | 组件行为 |
+| --- | --- |
+| `UPLOAD_ERR_NO_FILE` | 跳过未选择的文件，保留其所在分组 |
+| `UPLOAD_ERR_OK` | `tmp_name` 为非空字符串时构造文件，包括声明大小为 0 的文件。缺少路径或路径为空串时跳过 |
+| 其他明确的上传错误 | 即使 `tmp_name` 为空也按原键保留错误项，允许通过 `getError()` 读取错误码。`getStream()` 和 `moveTo()` 直接抛出 `FileException`，不打开文件、不触碰目标 |
+
+**统一保留原键。** 每一层按原键写入非 `null` 的转换结果，保留空分组。删除 `array_is_list()`、末层判定和 `array_values()`，不区分自动下标和显式下标。已被原生解析丢弃或覆盖的项不重建。同一路径混作文件和分组由提交方负责。
+
+例如原生 `docs` 有键 0、1、2，第一项未选文件，结果保留 1、2。按原键与其他字段关联。纯列表展示需要连续索引时，调用方在具体列表上使用 `array_values($request->getUploadedFile('docs') ?? [])`。
+
+[6.2.0](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_request.cc#L569-L579) 和 [6.3.2](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_request.cc#L765-L790) 生成的 `size` 和 `error` 都是整数。两种结构共用同一文件构造入口，直接传入 `tmp_name`、`size`、`error`、`name` 和 `type`，不转换数字字符串。独立构造 [UploadFile](src/Message/UploadFile.php) 后执行 `moveTo()` 也要求整数 `UPLOAD_ERR_OK`，大小为非负整数或 `null`。移除对 `'0'` 错误码、十进制大小字符串和前导零的特殊处理。
+
+**订单附件示例。** 下表同样适用于两种 `http_parse_files` 配置。假设扩展已提供下列各项，业务读取 `$request->getUploadedFile('orders')`。
+
+| 原生表单项 | 样例元数据 | 返回集合中的对应项 |
+| --- | --- | --- |
+| `orders[0][contract]` | `UPLOAD_ERR_NO_FILE` | `[0] => []`，保留订单分组 |
+| `orders[1][contract]` | `UPLOAD_ERR_OK`，临时路径有效，大小为 0 | `[1]['contract']` 是 UploadFile，`getSize()` 返回整数 0 |
+| `orders[2][contract]` | `UPLOAD_ERR_PARTIAL`，临时路径为空 | `[2]['contract']->getError()` 返回 `UPLOAD_ERR_PARTIAL`，不能打开或保存 |
+
+### 3.5 上传文件的保存与生命周期
+
+**区分源路径、读取流和目标文件。** 原生 Request 释放时，Swoole 按登记的路径清理上传临时文件。`Response::end()` 不决定清理时机。UploadFile 不持有原生 Request，不修改 `tmpfiles`，不提前打开流，也不删除或重命名源文件。仅保留 UploadFile 不能延长原生路径的有效期。异步任务应接收已经保存的目标路径。
+
+手动构造 `UploadFile` 时，调用方继续管理源文件。组件对两种来源使用相同的保存流程，无需记录来源或提供删除开关。
+
+**路径和已打开的流。** 临时路径消失不保证已打开的文件描述符立即失效。调用方不得依赖请求结束后仍能读取，也不应跨请求长期持有已打开的上传对象。UploadFile 析构时关闭自己仍持有的流，Request 不递归关闭上传集合。
+
+**调用方约定。** 预建目标父目录，选择独立于源文件的持久化路径，不得使用源文件的别名或复用原生 Request 仍登记的临时路径。目录权限、并发初始化、同名覆盖和锁由业务负责。
+
+**文件权限。** 新文件沿用运行环境的创建权限，组件不指定权限位、不调用 `chmod()`、不修改进程 `umask`。如需特定文件权限，请在 `moveTo()` 成功后自行设置并检查结果。若文件从创建起就必须限制访问，应提前配置目录和运行环境，避免保存后再收紧权限产生短暂暴露。
+
+**一次保存的执行顺序。**
+
+1. 检查已移动状态和上传错误，再检查目标参数。非字符串或空串抛 `InvalidArgumentException`，允许文件名 `'0'`。
+2. 父目录必须存在，目标只能是不存在的路径或普通文件。拒绝目录、符号链接（含悬空链接）和其他特殊文件，抛 `FileException`。前两步失败不打开或重新定位源流，不创建中间文件。无需预查 `is_writable($target)`，能否替换以实际创建和重命名结果为准。
+3. 取得或复用读取流，按 `$expected = $this->size ?? $stream->getSize()` 取得预期长度。有声明值时不再查询流大小。执行 `rewind()`，让部分读取过的文件也从头复制。不重开失效资源。
+4. 在目标目录用 `fopen($temporary, 'xb')` 独占创建中间文件。`copyStream()` 每次最多读取 1 MiB，复制到 EOF 并返回累计写入字节数。读取失败、未到 EOF 却读到空串、写入失败或短写均抛 `FileException`。有预期长度时，复制结束后只比较一次，长度不符即失败。若声明和流均未提供长度，以正常到达 EOF 且每块完整写入为准。
+5. 关闭中间文件，原子替换目标。不从旧文件复制权限、所有者、ACL 或扩展属性。
+6. 替换成功即将私有布尔值 `$moved` 从 `false` 置为 `true`，不清空路径或元数据，关闭并释放组件打开的读取流。此后 `getStream()` 和 `moveTo()` 均抛 `FileException`，文件名、声明大小和原始错误码仍可读。需要多份副本时由业务复制持久化文件。
+
+**替换前失败。** 清理本次创建的中间文件，保留原目标和原始异常。只有替换成功才标记已移动。调用方再次保存时沿用第 3 步，不恢复或重开被调用方关闭的流。
+
+**与 [PSR-7 UploadedFileInterface](https://www.php-fig.org/psr/psr-7/#36-psrhttpmessageuploadedfileinterface) 的差异。** 接口要求移动完成时移除原文件或流。这里保证当前对象只能成功保存一次，源路径在返回后仍可能存在，不保证立即移除。保存结果以目标提交为准，源路径的后续清理不参与返回值或异常判断。
+
+**异常契约。** 按 `UploadedFileInterface` 区分无效路径参数和运行时失败。[FileException](src/Exception/FileException.php) 直接继承 `\RuntimeException`，用于上传错误、资源不可用、重复移动及文件操作失败。不改变其他组件异常的继承关系。
+
+**保存示例。** 每行从一份独立的上传文件开始，内容为 `ABCDEF`，默认声明大小为 6。
+
+| 场景 | 操作 | 预期结果 |
+| --- | --- | --- |
+| 部分读取后移动 | 先读取 `AB`，再移动到已有目录下的 `/data/a.txt` | 目标为完整的 `ABCDEF`，组件读取流关闭，原生临时路径仍由 Swoole 管理 |
+| 重复使用 | 成功移动后再获取流或移动到 `b.txt` | 两种操作均抛 `FileException`，不创建第二份文件，`getSize()` 仍为 6 |
+| 保留上传对象 | 保存后仅保留 UploadFile，释放原生 Request | 正常清理后临时路径消失，持久化目标仍为 `ABCDEF` |
+| 手动构造 | 以 `/data/source.txt` 为源，保存到 `/data/copy.txt` | 两份文件均存在，调用方决定何时删除源文件 |
+| 父目录缺失 | 移动失败，业务建好目录后用仍有效的源重试 | 首次不打开源文件、不创建目录，第二次可成功 |
+| 复制中途失败 | 已复制 `ABC` 后写入失败，排除故障后重试 | 首次清理中间文件并保留旧目标，重试从头保存 `ABCDEF` |
+| 声明大小为 8 | 尝试覆盖内容为 `OLD` 的文件 | 长度校验失败，目标仍为 `OLD` |
+| 大小未知 | 手动构造时传 `null`，流大小为 6 | 复制完成后核对 6 字节。若流也无法提供大小，正常读到 EOF 且写入完整时同样成功 |
+| 目标为符号链接 | 尝试覆盖链接 | 链接及其指向的文件均保持不变 |
+| 已有只读文件 | 目录及系统允许替换只读普通文件 | 新文件沿用创建时的权限。若重命名被拒，旧文件保持不变并抛 `FileException` |
+
+## 4. Response 输出与失败处理
+
+**普通响应先完成业务，再提交一次。** 先确定业务结果，再构造对应的响应。缓冲 `write()` 只写入流，`sendFile()` 检查并选择文件，`end()` 只结束业务写入。最终提交由 `__response()` 完成。若业务在构造响应前失败，异常处理器可以根据异常构造本次响应。
+
+**业务异常本身不会改变响应状态。** 先写入再执行业务时，异常处理器仍面对同一个响应对象。已经写入的内容、选定的模式和提交进度继续有效。
+
+**流式响应允许边执行边发送。** Chunk 从首个有效块开始应用元数据并尝试发送正文。后续业务失败时，调用方按应用协议决定停止输出或发送流内错误消息，组件不把已开始的流改成普通错误响应。
+
+| 场景 | 操作 | 结果 |
+| --- | --- | --- |
+| 订单更新失败 | 更新抛错，尚未构造成功响应，异常处理器设置 409 并写入错误信息 | 最终只提交一次 409 响应 |
+| 提前写入成功信息 | 默认缓冲先写 `success`，更新抛错，又在原游标写 `error` | 若提交，正文为 `successerror`。调用方应将成功写入移到更新完成后 |
+| 提交后继续执行 | 响应已提交，后续操作抛错，再次调用 `__response()` | 返回 `false`，不产生第二份响应 |
+| SSE 中途失败 | 已发送两条事件，获取第三条时抛错 | 已发事件不可撤回，组件不自动生成错误事件或改发 500 |
+
+### 4.1 用显式调用选择模式
+
+**模式由组件入口决定。** 删除 `assertEmptyBody()` 及模式判断中的全部 `getSize()` 调用。首次绑定空流、非空流和大小未知的流都代表选择缓冲。切换前不读取正文、不检查游标、不推断调用方是否写过底层资源。
+
+| 操作 | 可以执行时的行为 |
+| --- | --- |
+| `getBody()` | 只取得流，不锁定模式。直接改流后再选择 Chunk 或文件，组件只发送选定来源，不检查被绕过的缓冲内容 |
+| `withBody($stream)` | 仅在未结束且处于初始或缓冲模式时允许绑定或替换。成功后选择缓冲，其他情形抛 `LogicException` |
+| `write($data)` | 先检查生命周期，再检查文件冲突。空串成功且不选模式、不提交头。`'0'` 是有效正文。非空写入走已选 Chunk，否则选择缓冲并沿用流当前游标 |
+| `redirect()` | 允许修改元数据时设置状态码和 `Location`，保留当前输出模式和内容，不创建流、不立即结束响应 |
+| `enableChunk(): void` | 单向选择 Chunk，可写期间重复启用幂等。启用本身不提交元数据，不提供关闭或切换入口 |
+| `sendFile($path)` | 仅未结束的初始模式允许选择。已选文件时再次调用直接抛 `LogicException`，同一路径也不例外，不检查新路径、不改变原选择。首次空路径抛 `InvalidArgumentException`，非可读普通文件抛 `RuntimeException`。检查失败仍为初始模式 |
+
+先检查生命周期，再判断模式。跨模式调用在切换前抛 `LogicException`。两种 Chunk 阶段属于同一输出模式，重复启用不会退回首块之前。`redirect()` 与 `setCookie()` 共用元数据可写判断，结束或首块锁定后按第 4.2 节返回 `false`。原生 [redirect()](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_response.cc#L1976-L1999) 会立即结束响应，组件不调用它。
+
+**输出选择示例。** 每行从新响应开始，冲突时只描述该次调用对响应对象的影响。
+
+| 操作顺序 | 预期结果 |
+| --- | --- |
+| `getBody()` → `sendFile('a.pdf')` | 允许发送文件，单纯取流未选定缓冲模式 |
+| `withBody(new Stream('ABC'))` → `write('Z')` | 此 Stream 初始游标在 0，缓冲内容为 `ZBC`。需要追加时由调用者先定位到末尾 |
+| `withBody(new Stream('ABC'))` → `(string) $response->getBody()` → `write('Z')` | 当前 SplStream 读完后游标在末尾，得到 `ABCZ`。自定义流以其实际行为为准 |
+| `write('')` → `enableChunk()` → `write('0')` | 发送一个内容为 `0` 的有效块 |
+| `withBody(空流)` → `enableChunk()` | 抛 `LogicException`，保留缓冲模式 |
+| `write('A')` → `sendFile('a.pdf')` | 抛 `LogicException`，缓冲正文仍为 `A` |
+| `sendFile('a.pdf')` → `redirect('/login')` | 文件模式保持不变，设置重定向状态与 `Location`。组件不替业务撤销下载 |
+| `sendFile('a.pdf')` → `sendFile('b.pdf')` 或再次选择 `a.pdf` | 第一次成功后，第二次抛 `LogicException`。若调用方捕获后继续提交，选中的仍为 `a.pdf` |
+| `sendFile('missing.pdf')` 失败，捕获后选择 `b.pdf` | 首次未选定文件，允许选择可读的 `b.pdf`。两次选择操作均未发送正文 |
+
+### 4.2 输出模式与生命周期
+
+只记录 `outputMode` 和 `lifecycle` 两个状态维度。`getSendFile()` 返回已选择的路径或 `null`，`isChunk()` 在两个 Chunk 阶段均返回 `true`。两者只读现有字段，不表示发送成功。
+
+| `outputMode` | 含义 |
+| --- | --- |
+| `MODE_INITIAL` | 尚未选择输出方式 |
+| `MODE_BUFFERED` | 提交缓冲正文 |
+| `MODE_FILE` | 已选定唯一文件，不允许再次选择 |
+| `MODE_CHUNK` | 已启用分块，尚未应用元数据 |
+| `MODE_CHUNK_STARTED` | 首块元数据已应用，后续只写正文。即使原生首块写入失败也保持此模式 |
+
+`isEndResponse()` 返回以下既有整数常量。只有 `STATUS_NOT_END` 允许业务写入。
+
+| `lifecycle` | 含义 |
+| --- | --- |
+| `STATUS_NOT_END`（0） | 可以构造响应，也可以直接最终提交 |
+| `STATUS_LOGICAL_END`（1） | 已调用组件 `end()`，停止构造，只允许最终提交，不再移交 |
+| `STATUS_REAL_END`（2） | 组件已开始最终提交，或因缓冲写入、首块元数据应用失败而终止。后续不允许再提交 |
+| `STATUS_RESPONSE_DETACH`（3） | 已成功移交原生响应 |
+
+- `end()` 仅将 0 推进到 1，重复调用不改变状态。结束后 `write()`、`redirect()`、`setCookie()` 返回 `false`，`withBody()`、`sendFile()`、`enableChunk()` 抛 `LogicException`。此时 `detach()` 返回 `null`。
+- 已进入 `MODE_CHUNK_STARTED` 时，`redirect()`、`setCookie()` 也返回 `false`。业务应在结束或首块锁定前确定元数据。组件不重写所有继承的消息修改方法来冻结对象。逻辑结束后擅自修改仍可能影响待提交内容，已应用的元数据则不会重发。
+- 原生响应引用使用 `?SwooleResponse`，保留 `getSwooleResponse()`。
+
+**无原生响应。** `new Response()` 可构造和序列化缓冲消息。`sendFile()` 仍检查路径并记录选择，`enableChunk()` 仅选择模式。实际提交、首次有效 Chunk 写入和实际分离都通过同一个私有方法取得原生引用。缺失时抛 `LogicException`，不记为 I/O 失败，不改变生命周期。无需访问原生对象的短路规则优先。
+
+**先加密，再写入。** 业务完成原文构造和加密后，只向响应写入密文。加密抛错时，本例还没有写入任何正文。
+
+```php
+$body = encrypt($raw);
+$response->write($body);
+$response->end();
+```
+
+此时再调用 `write('extra')` 返回 `false`，`withBody($stream)` 抛 `LogicException`。正常提交只发送 `$body`，组件不读取明文或提供结束后换流的特殊入口。
+
+### 4.3 正文格式与元数据
+
+**格式由写入方决定。** `Response::write(string $str)` 只处理已经生成的字符串。检查生命周期和文件冲突后，空串直接成功，其他数据按当前模式进入 `writeBuffer()` 或 `writeChunk()`。不解析数据、不推断媒体类型、不设置业务状态码。JSON、XML、CSV、SSE 和密文使用同一个入口。
+
+**JSON 由 Controller 完成。** `writeJson()` 的实现示意见第 9.6 节。先检查响应是否结束，再编码，随后设置状态码与 `Content-Type`，最后返回 `Response::write()` 的结果。Chunk 首块按此时的响应状态码判断是否允许正文。编码失败直接传播 `JsonException`。
+
+已选择文件后调用 `writeJson()` 属于调用错误。写入会因模式冲突被拒绝，先前设置的元数据不回滚。若首块已经发出，后续 `writeJson()` 可能改变消息对象的状态码，但不能改变已提交的 HTTP 状态。连续的 JSON 对象不会自动形成一份 JSON 文档。业务发送 NDJSON 等流式格式时，自行设置媒体类型、逐条编码并用 `write()` 写入分隔符。
+
+**元数据只应用一次。** 完成必要的正文准备后，依次调用原生 `status()`、`header()`（含 `Set-Cookie`），最后提交第 4.5 节允许的显式 `Content-Length`。在同一轮遍历中暂存长度项，避免前面字段设置失败时原生对象上残留业务长度。暂存只使用局部变量。
+
+- 忽略空值集合，保留空字符串和 `'0'`。每个保留的原键只调用一次 `header()`，单值使用实际首项，不能假定数组从 0 开始。多值按原顺序传数组。沿用原生字段名格式化，不建大小写索引。业务追加同名值应使用相同拼写。
+- 具体 Response 的 `setCookie()` 在元数据可写时立即用 [Swoole\\Http\\Cookie::toString()](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_cookie.cc#L375-L432) 生成单条字段值，追加至 `Set-Cookie`。返回 `false` 时不追加，异常直接传播。有效期相关的 Max-Age 在构造字段时确定，长任务应在接近提交时设置。
+- [原生 Cookie 编码](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_cookie.cc#L177-L206) 将空值编码为删除指令，`'0'` 是有效值。删除客户端 Cookie 需匹配原 Path 和 Domain。`withoutHeader('Set-Cookie')` 只移除消息中的待发送字段。
+- 手写 Cookie 也用同一拼写的 `Set-Cookie`。替换、追加、删除和审计共用 Header 集合。提交时[多值一次传数组](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_response.cc#L364-L372)，不重复调用原生 `cookie()`，不另存参数。
+
+**JSON 示例。** 普通响应调用 `writeJson(201, ['id' => 7], 'created')`，预期状态为 201，类型为 `application/json;charset=utf-8`，正文为 `{"code":201,"result":{"id":7},"msg":"created"}`。若结果中含 `NAN`，编码抛出 `JsonException`，本次调用未设置 JSON 头或写入正文。
+
+### 4.4 提交、分离与失败
+
+**最终提交顺序。** `__response()` 对 `STATUS_REAL_END` 和 `STATUS_RESPONSE_DETACH` 直接返回 `false`。其余情况先取得原生引用，随即进入 `STATUS_REAL_END`，再按模式准备正文并应用元数据。后续失败不恢复提交机会。
+
+| 阶段 | 处理方式 |
+| --- | --- |
+| 初始或缓冲 | 允许正文时只把已初始化的流转成字符串一次，保存在局部变量中，应用元数据后 `end($content)`。没有流时不为提交创建流 |
+| 文件 | 允许正文时应用元数据并直接调用原生 `sendfile()`，不重复预检。零字节文件交给扩展。204、205、304 跳过文件发送 |
+| Chunk | `MODE_CHUNK` 先应用元数据，成功后调用无参数 `end()`。`MODE_CHUNK_STARTED` 直接调用无参数 `end()`。不累计长度、不重建分块报文 |
+| 缓冲写入 | 按 `strlen($data)` 检查实际写入字节数。短写或流写入抛错时，先进入 `STATUS_REAL_END`，再抛 `RuntimeException` 或传播原异常，禁止提交残缺正文 |
+| 元数据应用 | 任一步返回 `false` 或抛错即停止。首次有效 Chunk 应用元数据失败时，先进入 `STATUS_REAL_END`，再返回 `false` 或传播原异常。最终提交时已经处于该状态 |
+| 原生 `write()`、`end()`、`sendfile()` | 直接返回本次调用结果，异常原样传播。组件不追加发送、不自动改状态码、不补调 `end()` |
+
+**分块写入与最终提交相互独立。** 元数据锁定后，即使原生 `write()` 返回 `false` 或抛错，也无法据此判断实际发送进度。调用方决定是否继续生产数据。后续显式写入或最终提交仍走正常流程，不重放元数据。`__response()` 的返回值不汇总历次写入结果。
+
+**自定义流的边界。** [PSR-7 StreamInterface](https://www.php-fig.org/psr/psr-7/) 约定 `__toString()` 不抛错。空字符串是有效结果。违反约定的实现如果抛错，直接传播。
+
+**分离。** 仅 `STATUS_NOT_END` 且尚未进入 `MODE_CHUNK_STARTED` 时允许尝试 `detach()`。其他情况返回 `null`，不调用原生分离。原生拒绝时保留状态，成功时返回 fd 并进入 `STATUS_RESPONSE_DETACH`。成功分离表示调用方接管原生响应。原对象中未提交的状态码、Header（含 Cookie）、缓冲正文和文件选择均不自动发送或迁移，调用方自行处置。
+
+`Response::createFromFd($fd)` 仅在原生 `Swoole\Http\Response::create($fd)` 成功时构造独立响应。原生返回 `false` 时抛 `RuntimeException`，原生抛出的异常直接传播。不预查连接、不自动重试，创建成功也不保证后续写入成功。接管方按原请求的业务约定自行组织输出。组件不保存 fd 到请求的映射，不支持用新对象续写已经开始的分块报文。直接操作原生对象的责任见第 2 节。 `StreamInterface::detach()` 只分离流资源。
+
+**原生析构边界。** “不重发”只约束组件发起的调用。[原生 Response 析构](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_response.cc#L110-L131) 可能自行结束未完成的响应。组件不依赖析构发送错误响应，也不为阻止析构而调用 `detach()`。
+
+| 场景 | 样例输入 | 预期结果 |
+| --- | --- | --- |
+| 无原生对象 | `new Response()` 写入 `A` 后直接调用 `__response()` | 抛 `LogicException`，未读取正文或消耗提交机会，仍可写入 `B` 并序列化 `AB` |
+| 首次选择下载失败 | `sendFile()` 时文件不存在 | 当场抛 `RuntimeException`，未选择文件模式、未应用元数据，业务可捕获并设置 404 |
+| 缓冲短写 | `write('ABC')` 实际只写入 2 字节 | 进入 `STATUS_REAL_END` 并抛 `RuntimeException`，捕获后调用 `__response()` 返回 `false`，不发送 `AB` |
+| 首块元数据失败 | 原生状态设置成功，设置 Header 返回 `false` | 进入 `STATUS_REAL_END`，本次写入返回 `false`，未调用原生 `write()`。再次写入或提交均返回 `false`，不重放状态 |
+| 首块正文失败 | 元数据应用成功，原生 `write('A')` 返回 `false` | 本次返回 `false`，元数据已锁定。若业务继续写 `B`，只调用原生 `write('B')` |
+| 分块中途失败 | 第二块返回 `false`，业务停止生产数据，随后调用 `__response()` | 正常调用一次原生 `end()`。若返回 `true`，仅表示本次结束调用成功 |
+| 下载发送失败 | 文件选定后被删除，原生 `sendfile()` 返回 `false` | 提交返回 `false`，不再调用 `end()` 或重试下载 |
+| 分离成功 | 缓冲 `hello` 后 `detach()` 返回 fd 42 | 原响应不再提交，接管方创建的新响应没有 `hello` |
+| 接管失败 | 已成功分离，原生 `create($fd)` 返回 `false` | `createFromFd()` 抛 `RuntimeException`，不创建空响应，旧对象仍保持分离 |
+| 分离被拒 | 已成功发送首个有效块后调用 `detach()` | 返回 `null`，原响应仍负责收尾 |
+| 逻辑结束后分离 | `write('OK')` → `end()` → `detach()` | 返回 `null`，不调用原生分离，最终提交仍发送 `OK` |
+
+### 4.5 无正文状态与 Chunk 锁定
+
+**状态码判断。** `statusAllowsBody()` 只判断响应状态码。
+
+```php
+private function statusAllowsBody(): bool
+{
+    return !in_array((int) $this->getStatusCode(), [204, 205, 304], true);
+}
+```
+
+**缓冲和文件。** `sendFile()` 在初始模式下用 `is_file()` 和 `is_readable()` 检查可读普通文件，调用方可当场捕获异常。检查不保证文件持续有效。最终提交才按状态码决定是否读取缓冲流或调用原生 `sendfile()`。204、205、304 跳过正文，应用允许的元数据后调用一次无参数 `end()`。
+
+**Chunk。** 通过第 4.1 节的可写检查后，按下列顺序处理。首次有效块指锁定前遇到的第一个非空且状态码允许正文的块，`'0'` 也是有效块。
+
+1. 空串直接返回 `true`。锁定前遇到非空块且状态码为 204、205 或 304 时抛 `LogicException`，不调用原生方法、不消耗提交机会。
+2. 首次有效块先取得原生引用，成功应用元数据后立即进入 `MODE_CHUNK_STARTED`，再调用原生 `write($data)`。元数据失败与正文发送失败分别按第 4.4 节处理。
+3. 锁定后继续发送非空块，不再检查消息对象的状态码或重复应用元数据。最终按第 4.4 节收尾。
+
+**无正文时的字段过滤。** 只过滤发往扩展的字段，按名称忽略大小写，不改消息对象。
+
+| 无正文情形 | `Transfer-Encoding` | `Content-Length` |
+| --- | --- | --- |
+| 204、205 | 跳过 | 跳过。204 禁止该字段，205 无需组件补零 |
+| 304 | 跳过 | 仅传递业务显式提供的长度，须等于对应 200 响应的正文长度 |
+
+显式长度由调用方负责。组件不为计算长度而读取正文、打开文件或模拟压缩。原生补头限制见第 8 节。协议依据为 [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)、[§15.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.6) 和 [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)。1xx 临时响应、协议升级和 CONNECT 隧道不纳入本轮最终响应流程。
+
+**状态变化示例。** 以下均假设原生调用成功。
+
+| 操作顺序 | 最终输出 |
+| --- | --- |
+| Chunk 写入 `A`，再将对象状态改为 204，继续写入 `B` | 状态 200，先后发送 `A`、`B` |
+| Chunk 在 204 时写 `A` | 抛 `LogicException`，仍为 `MODE_CHUNK`，没有发送任何字段或正文 |
+| Chunk 在 304 时写空串后提交 | 写入返回 `true`，提交时只应用允许的元数据并调用无参数 `end()` |
+| 缓冲模式在 204 时写 `A`，改为 200 后写 `B` 并提交 | 状态 200，发送 `AB`，提交时才判断是否发送正文 |
+| 缓冲 `ABC` 后在提交前改为 204 | 状态 204，无正文 |
+| 发送可读的 `report.pdf`，未手动指定类型，扩展识别为 PDF | `application/pdf`，发送文件 |
+
+## 5. Dispatcher 路由与控制器
+
+### 5.1 单次分发
+
+保留 `dispatch()`、`controllerExecutor()` 和 `onException()` 的签名、可见性及扩展方式。初始化入口见第 5.2 节。一次 `dispatch()` 最多进入一个控制器。把当前 `goto` 和深层嵌套改为按职责返回。
+
+1. `dispatch()` 在请求异常捕获范围外调用 `initRouter()`，只在 `initRouter()` 内判断一次是否已初始化。随后解析路由，得到按第 5.3 节格式化的控制器路径或 `null`。仅 `null` 表示停止。
+2. 按匹配结果的首项决定处理方式。缺少 Router 时直接使用 `[\FastRoute\Dispatcher::NOT_FOUND]`。仅在 `FOUND` 分支、执行回调或解析固定目标之前调用 `$request->setRouteParams($routeInfo[2])`。静态路由传入空数组，写入流程一致。
+3. 若选中控制器路径，将第 5.3 节确定的格式化结果直接交给可重写的 `controllerExecutor()`，定位类和 Action，构造新实例，调用一次 `__hook()`。Dispatcher 不负责提交响应。
+
+| 分发结果 | 处理方式 |
+| --- | --- |
+| `FOUND` | 执行已注册的处理器。处理器完成后不自动回退，`globalMode` 不参与判断 |
+| `NOT_FOUND` | 已配置未命中回调时交给该回调。否则 `OPTIONS *` 返回 404，普通路径仅在 `globalMode=false` 时回退默认控制器，`globalMode=true` 时设置 404 并停止 |
+| `METHOD_NOT_ALLOWED` | 已配置方法不匹配回调时交给该回调。否则设置 405 和 `Allow` 并停止。两种 `globalMode` 都禁止自动回退 |
+| 控制器 `__hook()` 的任何返回值 | Dispatcher 忽略。包括 Action、`actionNotFound()` 和自定义 `__hook()` 返回的字符串 |
+
+**由注册入口决定字符串的含义。** 仅 FastRoute 的路由处理器先区分字符串与其他可调用形式。`DispatcherConfig` 的三个专用 Setter 保留原参数名，通过 `callable` 类型声明校验，内部以默认值为 `null` 的属性原样保存（PHPDoc 标注 `callable|null`）。不包装、不转换为 `\Closure`。Getter 原样返回，包括函数名、数组及原对象实例。执行时只判断是否为 `null`，有值即直接调用，不重复检查 `is_callable()`，不反射参数或根据返回值猜测是否已注册。
+
+| 注册入口 | 接受的处理器 | 调用参数与返回值 |
+| --- | --- | --- |
+| FastRoute 的 `get()`、`post()` 等 | 非空字符串直接指定控制器。闭包、可调用数组或可调用对象作为回调 | 回调接收 `($request, $response)`，按下述返回规则处理 |
+| `setRouterNotFoundCallBack(callable $routerNotFoundCallBack)` | 路径未命中回调 | `($request, $response)`，同路由回调 |
+| `setMethodNotAllowCallBack(callable $call)` | 方法不匹配回调 | `($request, $response, $allowedMethods)`，同路由回调 |
+| `setHttpExceptionHandler(callable $handler)` | 异常处理器 | `($throwable, $request, $response)`，忽略返回值 |
+
+**分发异常。** Router 的发现、注册、编译属于初始化阶段。首次分发直接传播初始化错误。路由匹配、业务回调和控制器构造或执行向外传播的异常才交给 `onException()`。默认 `Dispatcher::onException()` 在已注册处理器时调用它一次，忽略返回值。未注册时直接 `throw $throwable`，不修改响应状态、不输出异常消息或堆栈。处理器自身抛出的异常直接传播，不递归交给同一处理器。例如已选下载文件后 `afterAction()` 抛错且异常传播至 Dispatcher，未注册处理器时原异常继续传播，不会因追加错误正文再触发文件模式冲突。
+
+**返回规则。** 路由、未命中和方法不匹配回调只有返回非空字符串时才选择控制器，包括 `'0'`。其他返回值均停止分发，包括布尔值、`null`、空字符串和无显式返回。首页用 `/`。回调返回的路径不再作为函数执行。三类回调执行后统一筛选返回值，选中的新目标按第 5.3 节格式化一次。固定路径、异常处理器和控制器返回值不参与筛选。
+
+例如已有全局函数 `handleNotFound`，`$routes->get('/help', 'handleNotFound')` 将目标按 `/handleNotFound` 定位。注册 `$config->setRouterNotFoundCallBack('handleNotFound')` 后，未命中时调用该函数。若函数返回 `'/error/show'`，只执行一次控制器定位。若函数已写入错误响应且无返回值，则直接停止。
+
+例如 `$config->setMethodNotAllowCallBack([$handler, 'deny'])` 后，`$config->getMethodNotAllowCallBack()` 返回 `[$handler, 'deny']`，其中对象仍是传入的 `$handler`。调用方需保证该方法在执行位置可公开调用。原本传入的闭包也保留同一实例。
+
+**处理未命中。** 自定义未命中或方法不匹配回调接管对应结果，沿用上述返回约定。组件不在回调之后补默认状态或重新匹配路由。默认 404、405 只设置状态和必要的头，不生成错误页面，不提前提交响应。`globalMode` 仅决定没有自定义回调的 `NOT_FOUND` 如何处理。
+
+**允许方法只整理一次。** 按 FastRoute 返回的允许方法列表保序去重，不要求与单条路由的声明顺序相同，不根据 GET 推断业务是否支持 HEAD。需要对外声明 HEAD 时显式注册，或在自定义 405 回调中按实际支持情况设置。默认处理器用逗号和空格连接该列表，设置 405 和 `Allow`。自定义方法不匹配回调收到同一份数组，自行决定响应，返回 405 时应提供 `Allow`。参见 [RFC 9110 §15.5.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.6)。
+
+**注册方法与实际允许方法。** FastRoute 会把显式注册的 HEAD 拒绝回调也视为 HEAD 路由。若业务对 HEAD 返回 `405` 和 `Allow: GET`，还应在 `setMethodNotAllowCallBack()` 中对同一资源使用相同的允许列表，否则 POST 可能收到包含 HEAD 的 `Allow`。组件不分析处理器意图、不额外维护方法黑名单。第 9.8 节示例直接为 GET 资源实现 HEAD 元数据处理。
+
+例如依次注册 GET、POST、DELETE 到 `/user`，收到 `PUT /user`。回调取得 `['GET', 'POST', 'DELETE']`，可直接调用 `$response->withStatus(405)->withHeader('Allow', implode(', ', $allowedMethods))`，无需自行维护路由清单。
+
+**方法限制的作用范围。** 假设只注册 `POST /user/delete`，存在普通控制器 `User::delete()`，关闭 `pathInfoMode`，未配置自定义回调。
+
+| 请求 | FastRoute 结果 | `globalMode=false` | `globalMode=true` |
+| --- | --- | --- | --- |
+| `POST /user/delete` | FOUND | 注册处理器 | 注册处理器 |
+| `GET /user/delete` | METHOD_NOT_ALLOWED | 405，`Allow: POST` | 405，`Allow: POST` |
+| `GET /user/delete.html` 或 `GET /user/delete.php` | NOT_FOUND | 回退到 `User::delete()` | 404 |
+
+即使开启路径格式化，如果只注册 `POST /orders/remove` 映射到 `/user/delete`，直接请求 `GET /user/delete` 仍可能走默认控制器入口。仅允许注册路径时启用 `globalMode` 并约束自定义回调。允许回退时，业务自行限制控制器的方法和权限。组件不反查映射、不重新匹配。
+
+**移除旧机制。** 从 [Dispatcher](src/Dispatcher.php) 删除 `MAX_FORWARD_COUNT`、路径比较、次数检查和递归分发。从 [Request](src/Request.php) 删除未发布的 `$__forward_count`、`__getForwardCount()` 和 `__forward()`。不新增路径暂存、恢复逻辑或替代入口。`__hook()` 的直接返回和异常处理见第 6.1 节。
+
+**业务迁移。** 旧 Action 中的 `return '/user/detail';` 不再转交处理。若旧地址只是别名，在 Router 中直接注册 `$routeCollector->get('/legacy', '/user/detail');`。若目标取决于请求，在路由回调中返回控制器路径。映射只执行目标控制器的生命周期，原 Action 的校验、权限和其他副作用需在迁移时显式保留。需要复用业务处理时提取公共服务，由当前 Action 完成响应。只有确实要客户端发起新请求时才使用 `redirect()`。
+
+**一个处理方完成输出。** Action 已经 `write()`、选定下载、重定向或结束响应后，又返回路径期待继续处理，属于调用错误。Dispatcher 直接忽略返回值，无需查看响应状态、清空正文、拼接输出或为此报错。例如健康检查回调直接 `return $response->write('OK');` 或写入后省略 `return`，都不会再进入控制器。已输出却又选择控制器的后果由调用方负责。
+
+**分发示例。** 各行独立，未特别说明时未配置错误回调。
+
+| 请求与配置 | 匹配或回调结果 | 最终行为 |
+| --- | --- | --- |
+| `GET /health` | 回调写入 `OK` 后返回 `true` 或省略返回值 | 正文为 `OK`，不创建控制器 |
+| `GET /latest` | 回调返回 `/article/detail.html` | 定位 `Article::detail()`，不再匹配 `/article/detail` |
+| `GET /missing`，开启 `globalMode` | 未命中 | 404，组件不生成错误页 |
+| `GET /missing`，未命中回调返回 `/error/show` | 未命中，由回调明确选择控制器 | 执行 `Error::show()`，不额外覆盖其状态码 |
+| `POST /orders`，仅注册 `GET /orders` | 方法不匹配 | 405，`Allow: GET`，不回退同名控制器 |
+| `POST /orders`，显式注册 GET 和 HEAD | 方法不匹配 | 405，`Allow: GET, HEAD` |
+| `GET /legacy` 已执行 Action | Action 写入 `done` 并返回 `/article/detail` | 只保留 `done`，忽略 Action 返回的路径 |
+
+### 5.2 统一配置、静态注册与 Worker reload
+
+**同一份配置。** `Dispatcher` 构造时只保存 `DispatcherConfig` 引用，未传时为本实例新建。`getConfig()` 和 `Router::initialize()` 取得同一个对象。业务可以先创建 Dispatcher，再于首次分发前完成配置。不同分发器需要独立策略时分别创建配置。
+
+| 配置项 | 默认值 | 首次分发前 | 静态 initialize() 内 | 初始化完成后 |
+| --- | --- | --- | --- | --- |
+| `namespacePrefix` | 空串 | 可设 | 已用于定位 Router，不再修改 | 只读 |
+| `maxDepth` | 5 | 可设 | 可设 | 只读 |
+| `globalMode`、`pathInfoMode` | false | 可设 | 可设 | 只读 |
+| `httpExceptionHandler`、`routerNotFoundCallBack`、`methodNotAllowCallBack` | null | 可设 | 可设 | 只读 |
+
+同一项以最后一次合法设置为准。只读是使用约定，`readonly` 仅限制配置引用的重新赋值。组件不复制、冻结或检测变更。
+
+**首次分发。** 私有 `initRouter()` 根据命名空间查找 `Router`，空前缀对应全局类 `Router`。已定义的业务类必须实现 `RouterInterface`，类型不符抛 `RouterError`。通过 `FastRoute\simpleDispatcher()` 创建局部 Collector，调用一次静态注册方法并编译规则。Dispatcher 直接持有匹配器，不构造业务 Router，也不保存 Collector、DataGenerator 或原始路由表。
+
+**同步注册。** 从业务类加载到编译完成禁止切换协程或重入分发。初始化不得依赖第一个请求，需要等待的数据提前准备。业务可以将 `$routes` 交给模块同步注册。每次请求运行的处理器可以使用协程。
+
+```php
+namespace App\HttpController;
+
+use EasySwoole\Http\AbstractInterface\RouterInterface;
+use EasySwoole\Http\DispatcherConfig;
+use FastRoute\RouteCollector;
+
+final class Router implements RouterInterface
+{
+    public static function initialize(RouteCollector $routes, DispatcherConfig $config): void
+    {
+        $config->setPathInfoMode(false);
+        $routes->get('/orders', '/order/index');
+    }
+}
+```
+
+**初始化结果。** 赋值在编译成功后完成。若注册或编译抛错，异常直接传播，不调用 HTTP 异常处理器。配置对象上已发生的写入不会回滚，注册代码不得依赖失败后的清空或重建。
+
+| 私有 `$router` 的值 | `dispatch()` 的行为 |
+| --- | --- |
+| `null` | 尚未完成初始化。进入初始化流程，失败仍为 `null`，下次独立分发可重新尝试 |
+| `false` | 无业务 Router，不重复查类，统一进入 `NOT_FOUND`，包括自定义回调、全局模式和星号规则 |
+| `\FastRoute\Dispatcher` | 后续请求直接复用匹配器。即使注册零条规则也按正常空表匹配 |
+
+**无 Router 的例子。** 对 `GET /orders`，已设置未命中回调时由它接管。未设置时，`globalMode=true` 得到 404，`false` 才尝试默认控制器。要求仅放行已注册路由时，应在首次分发前设置 `globalMode=true`，缺失的 Router 文件无法执行自己的配置。
+
+**回调持有的引用。** 路由处理器和专用回调可能随 Worker 长期存活。不要捕获 `$routes` 或把它存入对象属性，否则注册期数据仍会被引用。静态注册方法中没有 `$this`，可用 `static function` 或显式传入业务对象的方法，组件不检查闭包捕获内容。
+
+**Worker reload。** 同一 Worker 的第一次 `dispatch()` 初始化，之后复用。支持热更新的前提是父进程没有加载业务 Router 和待更新的处理器代码，也没有执行分发。新 Worker 继承未初始化的 Dispatcher，在首次请求时加载当前版本、重新设置配置并编译。静态方法只负责注册，更新能力来自加载时机。
+
+| 修改位置 | 替换 Worker 后的预期 |
+| --- | --- |
+| 业务 Router 文件中将 `/orders` 从 `/order/index` 改到 `/order/detail`，同时修改匹配开关或回调 | 新 Worker 首次分发使用新映射与策略，后续复用。旧 Worker 退出前仍可能使用旧规则 |
+| Worker 启动时重新读取的外部配置 | 新 Worker 使用重新读取的值，静态注册中的合法设置仍可覆盖 |
+| 只在父进程执行的配置、父进程已加载的类或闭包定义 | 普通 Worker reload 不重新运行或加载这些代码，需重启相应进程 |
+
+部署环境须能读取更新后的文件，包括自动加载映射与字节码缓存。HTTP 组件不识别进程角色，不监听 reload，不重置匹配器或按请求检查文件变化。
+
+### 5.3 FastRoute 匹配与控制器路径
+
+**入口路径。** 在业务回调前按第 3.3 节取得一次入口路径。空路径统一按 `/` 匹配，两种模式都只需注册根路由 `/`。URI 自身的空路径仍为 `''`。生成请求目标时保留查询串，路由匹配时忽略查询串。显式设置请求目标也不改变入口路径。
+
+**匹配阶段。** `DispatcherConfig` 默认关闭 `pathInfoMode`，FastRoute 直接匹配入口路径，保留扩展名和末段 `index`。如需沿用旧规则，在 `initialize()` 中调用 `$config->setPathInfoMode(true)`，对入口调用一次 [UrlParser::pathInfo()](src/UrlParser.php) 后匹配。未命中时不切换模式重新匹配。
+
+| URI 示例 | 自动生成的请求目标 | `pathInfoMode=true` 匹配值 | `pathInfoMode=false`（默认）匹配值 |
+| --- | --- | --- | --- |
+| `https://example.com` | `/` | `/` | `/` |
+| `/` | `/` | `/` | `/` |
+| `?a=1` 或 `/?a=1` | `/?a=1` | `/` | `/` |
+| `/passage/news.doc` | `/passage/news.doc` | `/passage/news` | `/passage/news.doc` |
+| `/a/b.v1.html?page=2` | `/a/b.v1.html?page=2` | `/a/b.v1` | `/a/b.v1.html` |
+| `/user/index` | `/user/index` | `/user` | `/user/index` |
+| `/user/detail` | `/user/detail` | `/user/detail` | `/user/detail` |
+| `/0` | `/0` | `/0` | `/0` |
+
+**路由参数示例。** 注册 `GET /download/{filename}`，请求 `/download/report.pdf?lang=zh`。两种模式均命中这条规则。开启时路由变量为 `['filename' => 'report']`，关闭时为 `['filename' => 'report.pdf']`。两者的 URI 路径都保留 `/download/report.pdf`。
+
+**末段动态参数。** 开启 `pathInfoMode` 时，路径格式化先于参数提取，影响所有包含点号的末段。需要原样保留这些值时关闭 `pathInfoMode`，组件不识别业务字段类型。
+
+| 路由 | 请求路径 | 开启时 | 关闭时 |
+| --- | --- | --- | --- |
+| `/account/{email}` | `/account/user@example.com` | `user@example` | `user@example.com` |
+| `/version/{version}` | `/version/1.2.3` | `1.2` | `1.2.3` |
+| `/price/{amount}` | `/price/100.25` | `100` | `100.25` |
+
+若同时注册 `GET /download` 和 `GET /download/{filename}`，末段 `index` 还可能改变命中的规则。
+
+| 请求路径 | 开启时 | 关闭时 |
+| --- | --- | --- |
+| `/download/index` | 命中 `/download` | `filename=index` |
+| `/download/index.pdf` | 命中 `/download` | `filename=index.pdf` |
+| `/download/report.v1.pdf` | `filename=report.v1` | `filename=report.v1.pdf` |
+
+**特殊文件名。** 沿用现有 `UrlParser::pathInfo()` 的末段解析，不为点开头或点结尾的文件维护例外表。以下为交给 FastRoute 的值。
+
+| 入口 | 开启时 | 关闭时 |
+| --- | --- | --- |
+| `/.well-known` | `/`，可能命中首页 | `/.well-known` |
+| `/download/.env` | `/download/` | `/download/.env` |
+| `/file.` | `/file` | `/file.` |
+
+需要精确区分这些地址时保持关闭 `pathInfoMode`，显式注册对应路由。还要禁止未命中时进入默认控制器，则开启 `globalMode` 并检查自定义未命中回调。
+
+**控制器定位阶段。** `pathInfoMode` 的作用到匹配为止。只要进入控制器定位，就使用经过一次 `pathInfo()` 处理的控制器路径。它去掉末段的最后一个扩展名，末段文件名为 `index` 时取上级路径。因此在默认分发或允许回退时，`/a/b.html`、`/a/b.php` 和 `/a/b` 都按 `/a/b` 定位同一个 Action。显式映射时以业务指定的目标为准。
+
+| 普通路径分发场景 | 交给 `controllerExecutor()` 的路径 |
+| --- | --- |
+| 无 Router，普通路径允许默认回退 | 跳过匹配，仅在定位控制器时对入口执行一次 `pathInfo()` |
+| 开启模式，允许回退 | 直接复用传给 FastRoute 的格式化结果 |
+| 关闭模式，允许回退 | 此时才对入口执行一次 `pathInfo()` |
+| 固定映射或回调返回控制器路径 | 两种模式都对指定目标独立执行一次 `pathInfo()`，不再处理入口 |
+
+**避免重复格式化。** 在本次分发的局部变量中保留入口和已计算的匹配路径，按上表直接选取结果。禁止将格式化结果再次传给 `pathInfo()`。例如 `/a/b.v1.html` 应得到 `/a/b.v1`，再次调用会误删 `.v1`。同理，`/api/index/index` 应保留为 `/api/index`。入口与业务指定的新目标是两个独立输入，无需在 Request 或 Dispatcher 属性中记录处理状态。第 5.1 节决定停止分发时，不再为控制器定位计算路径。
+
+**`OPTIONS *`。** 原生请求的 `path_info` 为 `*` 时，保留星号。两种 `pathInfoMode` 都把 `*` 原样交给 FastRoute，跳过 `UrlParser::pathInfo()`，避免它变为 `./*`。星号本身没有默认控制器。命中、方法不匹配和自定义未命中回调按第 5.1 节处理，显式映射的普通目标照常定位。未命中（含无 Router）且没有对应回调时返回 404，与 `globalMode` 无关。组件不自动生成成功的 OPTIONS 响应。普通 `OPTIONS /orders` 仍按路径匹配。参见 [RFC 9112 §3.2.4](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4)。
+
+**映射目标。** 固定目标和回调返回的路径共用格式化入口。目标须为非空字符串，首页写 `/`。缺少前导 `/` 时先在局部补齐，例如 `show` 按 `/show` 处理，避免 `dirname('show')` 产生 `.`。映射目标不再进入 FastRoute。
+
+例如固定目标 `time` 和回调返回的 `time` 都按 `/time` 格式化。需要调用同名函数时使用闭包显式调用。
+
+**保留请求。** 路由映射与回退均使用局部路径，不调用 `withPath()` 或 `withUri()`。例如 `/passage/news.doc` 映射到 `/document/show` 时，控制器读取的 URI 路径仍是 `/passage/news.doc`。业务主动修改 URI 时不回滚，回退仍使用进入分发时取得的路径。
+
+**HEAD 匹配与业务执行。** FastRoute 优先匹配显式 HEAD 规则，没有匹配时可回退到 GET。Request 方法仍为 HEAD。仅注册 GET、开启 `globalMode` 都不能阻止这一回退。
+
+| 请求与配置 | 执行结果与业务责任 |
+| --- | --- |
+| `HEAD /article/detail`，只有 GET 路由指向普通控制器 | 可能进入同一 `detail()`。若 GET 会增加浏览量，应提前分流，避免计数和正文生成 |
+| 同一路径另注册 HEAD 回调 | 优先执行 HEAD 回调，只设置元数据，无返回值即停止，不执行 GET 处理器 |
+| `HEAD /order/detail` 回退匹配 GET，目标为 REST | 查找 `HEADDetail()`，不代调 `GETDetail()`。缺失时默认只设置 404。自定义 `actionNotFound()` 和后续钩子仍需遵守无正文约定 |
+| `HEAD /report.pdf`，业务支持查询文件信息 | 业务判断文件是否可用并设置状态和媒体类型，不调用 `sendFile()` |
+
+例如显式注册不触发浏览量统计的 HEAD 入口，假设资源存在且已完成鉴权，GET 对应的媒体类型为 JSON。
+
+```php
+$routes->head('/article/detail', static function ($request, $response): void {
+    $response->withStatus(200)->withHeader('Content-Type', 'application/json');
+});
+```
+
+**从请求到 Action 的完整示例。** 假设存在普通控制器 `Index`、`A`、`Document`，没有同名的下级控制器。各行均为独立的 GET 请求，默认允许未命中回退。表中的 `A::b()` 表示创建控制器实例并调用其实例方法。“入口次数”和“目标次数”分别统计对请求路径和显式映射目标执行 `pathInfo()` 的次数。
+
+| 请求路径与配置 | FastRoute 匹配值 | 路由结果 | 入口次数 | 目标次数 | 控制器路径与预期执行 |
+| --- | --- | --- | ---: | ---: | --- |
+| `/?a=1`，开启 | `/` | 未命中，复用根路径 | 1 | 0 | `/` → `Index::index()` |
+| `/a/b.html`，开启 | `/a/b` | 未命中，复用匹配值 | 1 | 0 | `/a/b` → `A::b()` |
+| `/a/b.php`，关闭 | `/a/b.php` | 未命中，回退时格式化 | 1 | 0 | `/a/b` → `A::b()` |
+| `/a/b.php`，无 Router | 跳过匹配 | 默认分发 | 1 | 0 | `/a/b` → `A::b()` |
+| `/a/b.v1.html`，开启 | `/a/b.v1` | 未命中，复用匹配值 | 1 | 0 | `/a/b.v1` → `actionNotFound('b.v1')`，不调用 `b()` |
+| `/passage/news.doc`，开启 | `/passage/news` | 固定目标 `/document/show.php` | 1 | 1 | `/document/show` → `Document::show()` |
+| `/passage/news.doc`，关闭 | `/passage/news.doc` | 回调返回 `/document/show.php` | 0 | 1 | `/document/show` → `Document::show()` |
+| `/health`，关闭 | `/health` | 回调直接写入 `OK` | 0 | 0 | 不定位控制器 |
+
+例如开启模式并命中固定映射时，第一次处理 `/passage/news.doc`，第二次处理 `/document/show.php`。不会把第一次的结果 `/passage/news` 再次传给 `pathInfo()`。
+
+### 5.4 控制器定位、路由参数与生命周期
+
+**完整消费控制器路径。** `controllerExecutor()` 只接收已格式化的路径，不再调用 `pathInfo()`。仅在定位时忽略空路径段（例如 `/admin//user/edit` 与 `/admin/user/edit` 定位相同，FastRoute 仍按第 5.3 节匹配），保留 `'0'`。`maxDepth` 限制用作类路径的段数，不计 Action 或自动追加的 Index。剩余段数 N 大于 `maxDepth + 1` 时直接返回 404，不触发自动加载。否则按顺序检查以下两种划分，跳过超深的划分，不截断路径。路径只拆分一次，共用前 N−1 段的类名前缀，最后一段保留原值供 Action 查找。
+
+1. 全部 N 段作为类路径，Action 为 `index`。
+2. N 大于 0 时，前 N−1 段作为类路径，最后一段作为 Action。
+
+**减少无效类查找。** 只对候选类路径检查 PHP 标识符格式，明显不合法的段不参与类加载，不限制最后一段作为 Action 的尝试。例如 `/user/0` 跳过 `User\0` 及其下的 Index，仍可在 `User` 上查找 Action `0`。此检查仅减少明显无效的查找，不枚举保留字，不查询文件系统或缓存未命中结果。`/article/iphone` 的末段仍是合法类名，动态参数应由显式路由提取。
+
+**类名大小写。** 类路径各段沿用 `ucfirst()`，其余字符保持原样，Action 保留原名。例如 `UserProfile` 对应 `/userProfile/detail`，不保证 `/userprofile/detail` 在类加载前后或不同文件系统上得到一致结果。需要其他拼写时显式注册别名。组件不扫描目录或反射纠正类名。
+
+每种划分先检查同名类，再检查该命名空间的 Index。类路径为空时只检查根 Index。按顺序选定第一个存在的类后不因 Action 缺失改找其他类。Dispatcher、Controller 和 REST 均区分空串和 `'0'`。不把额外路径段隐式丢弃或转成参数，动态参数交给显式路由。
+
+**统一定位结果。** 定位阶段只解析类名和 Action。默认入口、固定目标和回调返回的路径共用同一规则，不传递来源标记。无候选类，或首个存在的类不可实例化、未继承 Controller 时，直接设置 404 并停止，不调用无关构造函数，不重新匹配路由或执行未命中回调。合法控制器构造或执行时抛出的异常按第 5.1 节与第 6.1 节处理。Router 本身的类型错误在第 5.2 节初始化时处理。
+
+**参数跟随请求。** Router 只返回匹配结果。Dispatcher 将变量原样交给当前 Request，回调、控制器钩子和 Action 直接从同一个 Request 读取。回调返回控制器路径时不再次匹配，参数保持为入口路由的变量。变量不写入 GET、POST、Attribute 或协程 Context，也不自动展开为 Action 实参。
+
+| 场景 | 读取结果 |
+| --- | --- |
+| `GET /user/0` 命中 `/user/{id}` | `getRouteParam('id', 'guest')` 得到字符串 `'0'` |
+| `GET /health` 命中静态路由 | `getRouteParams()` 为 `[]`，`getRouteParam('id')` 为 `null` |
+| 无 Router、未命中或方法不允许 | 本次请求没有匹配变量，默认控制器或错误回调读取到 `[]` |
+| 同一协程先后处理两个独立 Request | 各自持有匹配结果，读取时不需要协程 ID 或清理回调 |
+
+普通控制器的分发顺序为 `dispatch()` → 按需初始化路由 → 匹配与参数传递 → 创建控制器 → `onRequest()` → Action → `afterAction()`。路由回调直接处理并停止时不创建控制器。Dispatcher 不提交响应，异常处理器的返回值不触发再次分发。
+
+**定位示例。** 以下为普通 Controller。假设仅有 `Admin\User` 和 `Admin\Index` 两个控制器，另有已正确注册的 `Router` 类，查找深度足够。
+
+| 已格式化的控制器路径 | 定位结果 |
+| --- | --- |
+| `/admin/user/edit` | `Admin\User::edit()` |
+| `/admin/user` | `Admin\User::index()` |
+| `/admin/report` | `Admin\Index::report()` |
+| `/admin/user/0` | 尝试 Action `0`，未找到时调用 `actionNotFound('0')` |
+| `/admin/user/edit/42` 或 `/admin/user/edit/42/abc`，默认入口 | 404，不截断到 `edit()` |
+| `/router`，默认入口、固定映射或回调目标 | Router 类未继承 Controller，均返回 404 |
+| `/a/b/c/d/e/f/g`，`maxDepth=5` | 两种划分均超深，返回 404，控制器类查找次数为 0 |
+
+若 `GET /admin/user/edit/{id}` 映射到 `/admin/user/edit`，请求 `/admin/user/edit/42` 时执行 `Admin\User::edit()`。`onRequest()` 和 `edit()` 都可用 `$this->request()->getRouteParam('id')` 取得 `'42'`。Dispatcher 调用 `__hook()`，控制器依次调用 `onRequest('edit')`、`edit()`、`afterAction('edit')`。
+
+**同名优先级。** 另设 `Admin` 与 `Admin\Index` 两个控制器同时存在。无论默认入口还是显式目标，`/admin/index` 均格式化为 `/admin`，优先执行 `Admin::index()`。只有不存在 `Admin` 类时才尝试 `Admin\Index::index()`。
+
+**子控制器与 Action 同名。** 假设同时存在 `User\Detail::index()` 与 `User::detail()`。直接访问 `/user/detail` 和将 `/profile` 映射到 `/user/detail` 均优先执行 `User\Detail::index()`。映射字符串指定路径，遵循相同的类优先顺序。业务需要区分两个入口时，应避免路径重名。 例如后来新增 `User\Detail` 类，已有 `/profile` 映射也会转向该类。组件不记录曾经解析到的类或方法。
+
+**逻辑 Action 与实际方法名。** Dispatcher 只选逻辑 Action。普通 Controller 直接使用该名称，REST 在构造时按真实请求方法拼接 `$request->getMethod() . ucfirst($actionName)`。生命周期钩子和 `actionNotFound()` 接收最终名称。下表假设已选中 User 控制器。
+
+| 请求 | 普通 Controller | REST |
+| --- | --- | --- |
+| `GET /user` | `index()` | `GETIndex()` |
+| `POST /user` | `index()` | `POSTIndex()` |
+| `GET /user/detail` | `detail()` | `GETDetail()` |
+| `GET /user/0` | `actionNotFound('0')` | 尝试 `GET0()`，未找到则调用 `actionNotFound('GET0')` |
+
+若 `Admin\User::onRequest('edit')` 返回 `false`，则跳过 `edit()`，仍执行一次 `afterAction('edit')`。
+
+**两次独立异常。** 例如 Action 查询失败，`onException()` 处理后正常返回，随后 `afterAction()` 清理资源又抛错，`onException()` 可再次执行。业务决定如何记录和输出。组件不记录异常处理次数，不合并错误正文。
+
+**缺失 Action。** 已进入控制器且允许执行时，未找到可调用方法才进入 `actionNotFound($action)`。默认实现只调用 `$this->response()->withStatus(Status::CODE_NOT_FOUND)`，不生成正文、不清空已有输出、不提前提交。重写钩子时由业务决定响应，`afterAction()` 仍在 `finally` 中执行。已经提交的元数据无法改写。
+
+**REST 默认入口。** 移除 [REST](src/AbstractInterface/REST.php) 的占位 `index()`。例如 `GET /user` 缺少 `GETIndex()` 时直接进入 `actionNotFound('GETIndex')`，不尝试普通 `index()`。普通 Controller 的首页规则保持不变。
+
+## 6. 控制器与消息工具
+
+### 6.1 Action 与反射缓存
+
+[ReflectionCache](src/ReflectionCache.php) 用控制器传入的 `static::class` 直接索引类反射和允许方法列表，去掉重复计算的 `md5($class)`。不额外规范化外部传入的类名。缓存内容限于类及方法描述，不保存控制器实例、请求或解析结果。
+
+- 只扫描 public 非 static 方法。以小写方法名查询第 9.6 节的 `FORBIDDEN_METHODS` 常量。子类扩大可见性也不能将保留方法暴露为 Action。
+- 只对禁止表做小写匹配。普通 Action 保留原名和查找方式。允许 `__custom` 等非保留名称和正常的继承方法。即使生命周期方法公开或改写大小写，也只由控制器按生命周期调用。
+- `Controller::__hook()` 无参，调用 `$this->onRequest($actionName)`。控制器自行读取请求参数和业务上下文，不反射参数数量。
+- 仅当钩子未返回 `false` 且 Action 在允许列表中时调用 `$this->{$actionName}()`。`finally` 中执行 `afterAction()`，用局部 `$result` 保持直接调用的返回约定。若 `afterAction()` 抛错，先清空返回结果再交给 `onException()`。
+
+HTTP 只维护一份可调用方法列表，继续通过 `allowMethodReflections()` 和 `allowMethodReflection()` 提供查询。
+
+**Action 示例。** 假设 `User` 声明公开实例方法 `detail()` 和 `__custom()`、静态方法 `build()`，并将 `afterAction()` 公开。允许列表包含 `detail`、`__custom`，排除 `build`、`afterAction`。请求 `/user/afterAction` 不能直接执行钩子作为 Action，未命中处理结束后仍按生命周期调用一次 `afterAction()`。
+
+### 6.2 正文解析与集合操作
+
+**XML 每次按本次参数解析。** `xml()` 用当前 `options`、`className` 和原绑定正文调用 `simplexml_load_string()`，不缓存参数、可变对象或失败结果，解析失败仍返回 `false`。需要共享同一对象时保存局部变量。JSON 沿用每个控制器一次解析的数组缓存，空值、标量和非法输入返回 `[]`。
+
+语义等同于 `isset` 的单项查询可用 `?? null`。`getAttribute()` 和 `getRequestParam()` 仍区分键缺失与显式 `null`。`withoutAttribute()` 和 `withoutHeader()` 直接 `unset` 后返回当前对象，省去删除前的存在性判断，不改变 Header 键名规则。
+
+**多值 Header。** [Message::getHeaderLine()](src/Message/Message.php) 复用 `getHeader()`，返回 `implode(', ', $this->getHeader($name))`，缺失时返回空字符串。保持原键查询规则。需要逐条处理 `Set-Cookie` 时使用 `getHeader()`，文本序列化见第 6.3 节。
+
+| 场景 | 输入与操作 | 预期结果 |
+| --- | --- | --- |
+| JSON 对象 | 正文 `{"id":7}`，调用 `json()` | `['id' => 7]` |
+| JSON 标量 | 正文 `42`，调用 `json()` | `[]` |
+| XML 解析 | 正文 `<user><name>Li</name></user>`，首次解析后把对象中的姓名改成 Wang，再次调用 `xml()` | 新对象仍读到 Li。改变 CDATA 选项时也按本次参数重新解析 |
+| 多值头 | `withHeader('Allow', ['GET', 'POST'])` | `getHeaderLine('Allow')` 返回 `GET, POST`，`Utility::toString()` 输出两行 Allow |
+| 属性默认值 | 设置 `token=null`，读取 `getAttribute('token', 'guest')`，移除后再读 | 先得到 `null`，移除后得到 `'guest'` |
+
+### 6.3 RequestTarget 和文本序列化
+
+[Message\Request::getRequestTarget()](src/Message/Request.php) 优先返回非 `null` 且非空串的显式目标，包括 `'*'` 和 `'0'`。否则直接从当前 `UriInterface` 推导。普通路径沿用第 3.3 节，仅在查询串非 `null` 且非空串时追加 `?` 和查询串，保留 `'0'`，忽略片段。`OPTIONS *` 的目标为 `*`。不复制或缓存 URI，不改变构造签名。参见 [RFC 9112 §3.2.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.1)。
+
+**显式导出当前消息。** Request、Response 及其消息父类不提供 `__toString()`，URI 和 Stream 保留字符串转换。统一使用 `Utility::toString(MessageInterface $message, bool $withBody = true): string`。接受 PSR 请求或响应，其他消息缺少首行信息，抛 `InvalidArgumentException`。
+
+- 请求首行为 `方法 请求目标 HTTP/版本`，原样使用 `getRequestTarget()`，不做 `trim()`。响应首行为 `HTTP/版本 状态码 原因短语`。
+- Host 由请求构造和 `withUri()` 维护。导出只读取现有 Header，即使 URI 带主机也不补回已删除的 Host。
+- 遍历 `getHeaders()`，每个值输出一行 `名称: 值`，保留集合顺序、原键、空字符串和 `'0'`。每行以 `\r\n` 结束，头后再写一个 `\r\n`。不调用 `getHeaderLine()`，不拆分值内的逗号。
+- `withBody: false` 到空行即返回，绝不调用 `getBody()`。默认追加 `(string) $message->getBody()`，不附加换行。可能改变流游标。对尚无 Body 的文件或分块响应，显式读取可能创建空流。上传正文的来源见第 3.2 节。
+
+**审计边界。** 保留消息中已有的数据，不格式化正文、不推断类型、不脱敏。日志系统选择记录范围并保护凭据。原生路径可能已解码、头名可能已小写，不能保证恢复线上字节或用于原文签名。即使直接调用 HTTP/1.1 的 `getData()`，提前落盘时也可能取得改写后的数据。导出不校正长度，不拼接上传文件。
+
+| 场景 | 消息文本与额外信息 |
+| --- | --- |
+| 请求带 `Cookie: sid=a+b%2Bc`，开启 `http_parse_cookie` | 原生仅提供解析结果时，`getCookieParams()['sid']` 为 `a+b+c`，文本不补 Cookie |
+| 同一请求关闭解析，原生保留头 | 文本含 `cookie: sid=a+b%2Bc`，Cookie 参数为空 |
+| 响应调用 `setCookie()` | 即使关闭正文，仍输出每条已添加的 Set-Cookie |
+| 下载或 Chunk | 只描述消息的缓冲 Body，不打开下载文件，不缓存或重放分块。路径、模式和提交结果独立记录，见第 9.8.8 节 |
+| 直接操作原生 Response | 不追踪旁路输出，也不模拟原生自动补头、传输编码或压缩 |
+
+`appendQuery()` 的合并规则和相对地址示例见第 3.3 节。通用 Header 大小写策略和底层资源的手动操作不在本轮扩展范围。
+
+**请求文本示例。** `withUri()` 设置 `https://example.com:8443/a/b.html?view=1#top` 并生成 `Host: example.com:8443`。随后调用 `withoutHeader('Host')` 删除该字段，假设没有其他头，导出结果仅有以下请求行和结束空行。
+
+```http
+GET /a/b.html?view=1 HTTP/1.1
+
+```
+
+**响应文本示例。** 消息头 `Set-Cookie` 有两个值，第一个带到期日期。输出片段保留日期中的逗号，两条 Cookie 各占一行。
+
+```http
+Set-Cookie: a=1; Expires=Wed, 21 Oct 2037 07:28:00 GMT
+Set-Cookie: b=2
+```
+
+## 7. 行为验收目标
+
+| 范围 | 应满足的行为 |
+| --- | --- |
+| 请求与正文 | 无参请求默认 `GET /`，原生请求保留实际方法。读取参数、上传元数据和析构不触发正文加载。首次成功绑定后保留原流，转换结果与原文分开传递。路由、GET、POST 同名时各自保留原值，`getRequestParam()` 只合并 POST 和 GET，POST 优先 |
+| 上传 | 未访问时不创建上传集合，按键与完整读取共用结果，显式空集合阻止原生加载。两种结构仅转换元数据，跳过未选文件，保留原键、零字节文件和其他错误项。先检查目标，再打开源流。新建和替换均不指定权限，业务可在保存成功后自行设置。替换前失败保留旧目标，源有效时可从头重试。部分读取后可完整保存一次，成功后关闭读取流，禁止再取流或移动。分块复制的内存占用不随文件大小线性增长 |
+| 源文件生命周期 | 组件不删除源文件。Swoole 释放原生 Request 时清理登记的临时路径，持久化目标保持完整。手动提供的源路径由调用方清理 |
+| 业务与响应 | 普通响应只提交一次。业务异常不自动清空正文、重置元数据或触发第二次提交。流式输出中断不自动构造错误响应 |
+| 输出 | `write()` 不识别业务格式。正文模式互斥，重定向只修改元数据。文件仅允许成功选择一次，再选抛 `LogicException`。首次路径检查失败可修正后再选。缺少原生对象时不读取正文或消耗提交机会。加密在写入前完成，逻辑结束后禁止换流和分离。短写和首块元数据失败均进入 `STATUS_REAL_END`，不提交残缺内容，分离不迁移未提交内容，接管失败不恢复旧响应 |
+| Chunk | 单向启用，首次有效块应用完元数据即锁定。原生写入失败不重放，后续写入仍可调用，最终提交独立返回结果。首块前 204、205、304 下写非空数据抛 `LogicException`，不锁定元数据 |
+| HTTP 报文 | 组件按状态码抑制 204、205、304 正文。HEAD 由业务保证无正文，显式 HEAD 入口不触发 GET 处理器。按业务约定正确处理后，同一连接的下一条响应可独立解析 |
+| 路由匹配 | 仅首次分发触发静态注册，初始化错误直接传播。无 Router 按未命中处理。组件保留编译后的匹配器，不保留注册期 Collector。命中后先将路由参数交给 Request，路由回调及其选中的控制器读取相同的值。无参数时返回空数组，独立请求之间互不影响。默认关闭 `pathInfoMode`，保留末段点号和 `index`。两种模式在 FastRoute 中可匹配不同路径，空路径均匹配 `/` |
+| 配置与 reload | 构造参数、`getConfig()` 和静态注册共享配置。首个请求也使用注册完成后的策略。父进程未加载业务类时，新 Worker 首次分发重新发现并编译路由 |
+| 控制器路径 | 两种模式回退时均将 `/a/b.html` 和 `/a/b.php` 定位到 `/a/b`。多点路径 `/a/b.v1.html` 只去掉 `.html`。固定和回调映射各自按新目标格式化一次，不改写原 URI |
+| 路由结果 | 专用回调保留传入形式和对象身份，同名字符串在 FastRoute 中作为路径。路由回调无返回值或返回布尔值均停止分发，请求处理阶段有异常处理器时忽略其返回值，未注册时原样抛出异常，不自动写入错误响应。普通路径未命中按第 5.1 节处理，星号不回退控制器。方法不匹配时默认 405 携带 `Allow`，自定义回调收到相同方法列表并接管响应 |
+| 控制器 | 完整消费路径，所有入口找不到有效控制器时均返回 404。缺失 Action 默认只设 404，REST 缺少方法不回退普通入口。超深路径不触发控制器类加载，非法类名段不影响末段作为 Action。一次分发最多执行一个独立控制器实例。`__hook()` 与 Action 均无参调用，REST 按最终方法名调用钩子。生命周期钩子不作为 Action，返回路径不触发再次分发 |
+| 消息与工具 | 相对 URI、显式请求目标、Host 和多条 Set-Cookie 保留各自语义。`appendQuery()` 保留相对引用，新参数覆盖旧值。`getHeaderLine()` 用逗号和空格拼接，导出时逐值分行。XML 每次独立解析，JSON 保留数组缓存。元数据访问不隐式序列化正文 |
+| 消息审计 | 关闭正文不创建流，不补 Host。上传时保留扩展提供的正文，不重建原文。两次设置 Cookie 后查询、文本、提交均保留两条，移除后均无该字段。文件及分块模式不复制载荷 |
+
+## 8. 设计依据与限制
+
+以下为影响设计选择的局部观察，不能代表 4.x 已完成实现。
+
+- **依赖加载。** 本机 Spl 2.2.4 搭配 `psr/http-message` 1.0.1 时，`SplStream::seek(int $offset, ...)` 与旧接口无类型参数冲突，加载 Stream 即失败。1.1 可正常加载，组件不重写流方法兼容 1.0.x。
+- **请求路径。** Swoole 6.2.4 将 `/a%2Fb+c%252F` 解析为 `/a/b c%2F`。Dispatcher 使用解析后的 `path_info`，关闭 `pathInfoMode` 也不会恢复原始编码。
+- **上传索引。** 自动下标和显式连续下标在原生解析后可能完全相同，组件无法可靠区分。保留原键可维持附件与业务字段的关系。
+- **注册期资源。** FastRoute 的 DataGenerator 在生成匹配数据后仍可持有注册记录。第 5.2 节缩短了组件持有这些对象的时间，实际节省量取决于路由表和业务引用，尚未测量。
+- **原生临时文件。** [6.2.0](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_request.cc#L185-L199)、[6.2.4](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_http_request.cc#L211-L229) 和 [6.3.2](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_request.cc#L249-L276) 的源码均在原生 Request 释放时遍历临时路径并尝试删除。
+- **上传生命周期实测。** PHP 8.4.27、Swoole 6.2.4 下以 multipart 上传 `ABCDEF`，两种 `http_parse_files` 配置结果一致。回调内执行 `end()` 后临时路径仍在。保留原生 Request 时下一次请求仍能看到该路径，释放后路径消失。仅保留 UploadFile 时路径未保留。使用当时的组件保存后，目标仍为 `ABCDEF`。这些观察验证了原生清理时机，未验证第 3.5 节新增的一次性使用约束。
+- **控制器自动加载。** 部分 Composer 配置会在常驻 Worker 中记录查找失败的类名。第 5.4 节在查找前排除超深和明显不合法的候选，动态参数由 Router 提取。实际内存影响尚未测量。
+- **大文件复制。** 开启 `SWOOLE_HOOK_FILE` 的本地对照中，文件由 8 MiB 增至 64 MiB 时，1 MiB 分块复制的进程峰值 RSS 约为 43 MiB，单次复制整个文件则由约 50 MiB 升至 106 MiB。保留分块复制，数值仅供说明。
+- **响应提交。** 先发送首块再分离可能产生第二条状态行，因此首块应用元数据后禁止分离。选择下载时先检查路径，减少已知缺失文件造成的错误长度和 Cookie 残留。文件随后仍可能变化。尚未排除部分元数据应用失败后原生析构发送残留字段的风险，保留显式长度后置。
+- **自动长度头。** 在 Swoole 6.2.4 上关闭压缩，以 HTTP/1.1 请求同一资源，GET 返回 3 字节，条件 GET 返回 304。另测一个 204 响应。后两者均调用无参数 `end()`，未指定长度，客户端仍收到 `Content-Length: 0`。204 禁止此字段，示例中的 304 只能省略或声明 3。该结果不符合 [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)。组件不写入空值或空数组来影响原生补头。
+- **原生 HEAD 对照。** HTTP/1.1、关闭压缩、直接读取 TCP 字节。在 PHP 8.4.27 的 6.2.4、6.3.0、6.3.1、6.3.2 上，HEAD 调用 `end('ABCDEF')` 或发送同内容文件均在头后留下 6 字节。`write('ABC')`、`write('DEF')`、`end()` 留下 21 字节（含分块编码）。仅调用空 `end()` 时为 0 字节。复用连接时多余字节出现在下一条 GET 状态行前，可能影响解析，见 [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)。未验证 HTTP/2。
+- **消息导出对照。** PHP 8.4.27、Swoole 6.2.4、本机 HTTP/1.1 关闭压缩。用临时导出器对照原生服务，重复调用同名标量 `header()` 只保留最后一条，一次传数组保留多行。六条 Cookie 的编码、过期和删除样例与原生输出一致。未触发提前落盘时，两种 `http_parse_files` 配置下，1 MiB 附件的 multipart 正文均为 1,048,753 字节，完整导出正文摘要与发送端一致，关闭正文时未读取。下载和分块的载荷均不在缓冲 Body 中。
+- **上传阈值对照。** 同一环境下设置 `package_max_length = 65536` 和 `upload_max_filesize = 2097152`。参见 Swoole 6.2.0 的[阈值判断](https://github.com/swoole/swoole-src/blob/v6.2.0/src/server/port.cc#L563-L575)与[临时路径写入](https://github.com/swoole/swoole-src/blob/v6.2.0/src/protocol/http.cc#L238-L263)。下表单位为字节，报文长度随边界和路径变化。
+
+| 文件大小 | Content-Length | getContent() | getData() | 正文含临时路径 | 临时文件大小 |
+| --- | --- | --- | --- | --- | --- |
+| 8,192 | 8,305 | 8,305 | 8,447 | 否 | 8,192 |
+| 1,048,576 | 1,048,689 | 176 | 321 | 是 | 1,048,576 |
+
+最低版本 PHP 8.2、Swoole 6.2.0 的扩展接口已按源码核对。以上运行结果仅覆盖列明的环境，发布前仍需验证最低版本组合。
+
+## 9. 代码结构定义
+
+本章定义 HTTP 4.x 的实现骨架。第 2 至 7 节规定行为，本章确定代码放在哪里、谁持有状态、对象之间如何调用。业务示例见第 9.8 节。
+
+### 9.1 目录与依赖方向
+
+根命名空间为 `EasySwoole\Http`。目录对应子命名空间，每个文件定义一个同名类。
+
+```text
+src/
+├── Request.php                 Swoole 请求适配与路由参数读取
+├── Response.php                Cookie 编码、输出选择、原生提交与分离
+├── Dispatcher.php              路由匹配、传递匹配参数、控制器定位
+├── DispatcherConfig.php        分发、路由策略及三个专用回调
+├── ReflectionCache.php         类反射与允许调用的方法
+├── UrlParser.php               入口路径、控制器路径与查询参数
+├── Utility.php                 PSR 消息显式导出与头字段解析
+├── AbstractInterface/
+│   ├── RouterInterface.php      业务静态注册契约
+│   ├── Controller.php           单次请求的 Action 生命周期
+│   └── REST.php                 按真实 HTTP 方法选择 Action
+├── Message/
+│   ├── Message.php              协议版本、Header、Body
+│   ├── Request.php              方法、URI、请求目标
+│   ├── ServerRequest.php        请求参数、属性、上传集合
+│   ├── Response.php             状态码、原因短语
+│   ├── Uri.php                  URI 分量与拼接
+│   ├── Stream.php               PSR 流适配
+│   ├── UploadFile.php           单个上传文件的读取与保存
+│   └── Status.php               HTTP 状态常量与原因短语
+└── Exception/
+    ├── Exception.php            组件基础异常
+    ├── RouterError.php          Router 类型错误
+    └── FileException.php        上传文件操作失败
+```
+
+| 持有范围 | 对象与数据 | 释放边界 |
+| --- | --- | --- |
+| 多次分发共享 | Dispatcher、DispatcherConfig、编译后的匹配器、ReflectionCache | 配置只读。请求对象、路由变量、控制器实例不写入共享属性 |
+| 单次请求 | Request 及其路由参数、Response、控制器、已经创建的流与上传集合 | 消息只持有流引用，上传对象单独管理读取流，原生上传临时路径仍由 Swoole 管理 |
+| 单次调用 | 匹配结果、候选类名、待提交的长度字段、复制用中间文件 | 用局部变量，不增加请求级状态 |
+
+`Message` 层不依赖 Swoole、Router 或 Controller。根命名空间的 Request 和 Response 负责适配原生对象。Dispatcher 只分发，Controller 只构造业务响应。最终提交与分发是两个独立调用。
+
+**签名记法。** 以下是类定义清单，省略 PHP 的 `function`、方法体和普通访问器对应的存储字段。未标注可见性的方法均为 public，未声明返回类型的方法不补类型。继承来的方法只在重写时列出。`@internal` 表示组件内部跨类调用，业务不依赖这些入口。PSR 接口均来自 `Psr\Http\Message`，`SwooleRequest` 和 `SwooleResponse` 分别指原生 `Swoole\Http\Request` 和 `Swoole\Http\Response`。除第 9.2 节的消息类外，独立出现的 Request、Response 指根命名空间的具体类。
+
+### 9.2 消息、URI 与流
+
+本节类名均相对于 `EasySwoole\Http\Message`。父类集中实现存取逻辑，子类只覆盖数据来源和允许的写入操作。
+
+```text
+class Message implements MessageInterface
+    private ?StreamInterface $body = null
+
+    __construct(?array $headers = null, ?Stream $body = null, $protocolVersion = '1.1')
+    getProtocolVersion()
+    withProtocolVersion($version)
+    getHeaders()
+    hasHeader($name)
+    getHeader($name)
+    getHeaderLine($name)
+    withHeader($name, $value)
+    withAddedHeader($name, $value)
+    withoutHeader($name)
+    getBody()
+    withBody(StreamInterface $body)
+    protected createBody(): Stream
+    protected getInitializedBody(): ?StreamInterface
+
+class Request extends Message implements RequestInterface
+    __construct($method = 'GET', ?Uri $uri = null, ?array $headers = null,
+                ?Stream $body = null, $protocolVersion = '1.1')
+    getRequestTarget()
+    withRequestTarget($requestTarget)
+    getMethod()
+    withMethod($method)
+    getUri()
+    withUri(UriInterface $uri, $preserveHost = false)
+
+class ServerRequest extends Request implements ServerRequestInterface
+    private ?array $uploadedFiles = null
+
+    __construct($method = 'GET', ?Uri $uri = null, ?array $headers = null,
+                ?Stream $body = null, $protocolVersion = '1.1', $serverParams = [])
+    getServerParams()
+    getCookieParams($name = null)
+    withCookieParams(array $cookies)
+    addCookieParams(array $cookies)
+    getQueryParams()
+    getQueryParam($name)
+    withQueryParams(array $query)
+    addQueryParams(array $query)
+    getRequestParam(...$key)
+    getParsedBody($name = null)
+    withParsedBody($data)
+    addParsedBody(array $data)
+    getAttributes()
+    getAttribute($name, $default = null)
+    withAttribute($name, $value)
+    addAttributes(array $attributes)
+    withoutAttribute($name)
+    getUploadedFiles()
+    getUploadedFile($name)
+    withUploadedFiles(array $uploadedFiles)
+    protected createUploadedFiles(): array
+
+class Response extends Message implements ResponseInterface
+    getStatusCode()
+    withStatus($code, $reasonPhrase = '')
+    getReasonPhrase()
+
+class Uri implements UriInterface
+    __construct($url = '')
+    getScheme()
+    getAuthority()
+    getUserInfo()
+    getHost()
+    getPort()
+    getPath()
+    getQuery()
+    getFragment()
+    withScheme($scheme)
+    withUserInfo($user, $password = null)
+    withHost($host)
+    withPort($port)
+    withPath($path)
+    withQuery($query)
+    withFragment($fragment)
+    __toString()
+
+class Stream extends \EasySwoole\Spl\SplStream implements StreamInterface
+    继承流的构造、读写、定位、关闭和分离方法
+
+class Status
+    CODE_* 常量与状态短语表
+    static getReasonPhrase($statusCode): ?string
+```
+
+`getBody()` 和 `getUploadedFiles()` 分别使用各自字段的 `??=` 调用工厂。只有读取入口触发创建。响应提交通过 `getInitializedBody()` 查看已绑定的流。消息类不定义析构方法。请求目标只在读取时从当前 URI 推导。
+
+### 9.3 请求适配与上传
+
+```text
+final class Request extends Message\ServerRequest
+    private ?SwooleRequest $request = null
+    private array $routeParams = []
+
+    __construct(?SwooleRequest $request = null)
+    getSwooleRequest()
+    getRouteParams(): array
+    getRouteParam(string $name, mixed $default = null): mixed
+    @internal setRouteParams(array $params): void
+    withBody(StreamInterface $body)
+
+    protected createBody(): Message\Stream
+    protected createUploadedFiles(): array
+    private createUri(array $server, array $headers): Message\Uri
+    private parseHost(string $host): array
+    private normalizeFiles(array $files): array
+    private hasFileColumns(array $field): bool
+    private normalizeUpload(array $node, bool $columns): Message\UploadFile|array|null
+    private createUploadFile(array $file): ?Message\UploadFile
+
+class Message\UploadFile implements UploadedFileInterface
+    private const COPY_CHUNK_SIZE = 1048576
+    private ?Message\Stream $stream = null
+    private bool $moved = false
+
+    __construct($tempName, $size, $errorStatus, $clientFilename = null, $clientMediaType = null)
+    getTempName()
+    getStream(): Message\Stream
+    getSize()
+    getError()
+    getClientFilename()
+    getClientMediaType()
+    moveTo($targetPath)
+    __destruct()
+
+    private assertAvailable(): void
+    private validateTarget($targetPath): void
+    private copyStream($source, $target): int
+    private discardTemporary($target, string $path): void
+```
+
+- 构造方法只映射原生字段。先整理 Header，再用 `createUri()` 组装 URI。`parseHost()` 返回 `[string $host, ?int $port]`。Cookie、GET、POST 直接交给父类集合方法。
+- `setRouteParams()` 由 Dispatcher 调用，直接执行 `$this->routeParams = $params`。`getRouteParams()` 返回该数组，`getRouteParam()` 返回 `$this->routeParams[$name] ?? $default`。两种查询均无需加载 Body。
+- `createUploadedFiles()` → `normalizeFiles()` → 每个顶层字段判断一次结构 → `normalizeUpload()` 按原键递归 → `createUploadFile()` 创建叶子或返回 `null`。单键访问复用整棵树。
+- `getStream()` 与 `moveTo()` 共用 `assertAvailable()`。`moveTo()` 校验目标后取得读取流，按第 3.5 节确定预期长度并回到开头。`copyStream()` 接收两个文件资源，只负责分块复制并返回字节数。`moveTo()` 在替换前核对已知长度，成功替换后标记 `$moved` 并关闭读取流。
+
+### 9.4 响应构造与提交
+
+```text
+final class Response extends Message\Response
+    const STATUS_NOT_END = 0
+    const STATUS_LOGICAL_END = 1
+    const STATUS_REAL_END = 2
+    const STATUS_RESPONSE_DETACH = 3
+    private const MODE_INITIAL = 0
+    private const MODE_BUFFERED = 1
+    private const MODE_CHUNK = 2
+    private const MODE_CHUNK_STARTED = 3
+    private const MODE_FILE = 4
+
+    private ?SwooleResponse $response = null
+    private int $lifecycle = self::STATUS_NOT_END
+    private int $outputMode = self::MODE_INITIAL
+    private ?string $sendFile = null
+
+    __construct(?SwooleResponse $response = null)
+    getSwooleResponse()
+    withBody(StreamInterface $body)
+    write(string $str)
+    enableChunk(): void
+    sendFile(string $sendFilePath)
+    getSendFile(): ?string
+    isChunk(): bool
+    redirect($url, $status = Status::CODE_MOVED_TEMPORARILY): bool
+    setCookie(string $name, string $value = '', int $expire = 0, string $path = '/',
+              string $domain = '', bool $secure = false, bool $httponly = false,
+              string $samesite = ''): bool
+    end()
+    isEndResponse()
+    detach(): ?int
+    static createFromFd(int $fd): Response
+
+    @internal __response(): bool
+
+    private requireNative(): SwooleResponse
+    private assertMode(int $mode): void
+    private canSetHeaders(): bool
+    private statusAllowsBody(): bool
+    private writeBuffer(string $data): bool
+    private writeChunk(string $data): bool
+    private applyHeaders(SwooleResponse $native): bool
+```
+
+`Status` 指 `Message\Status`。状态转移与失败行为以第 4 节为准。内部方法之间按以下顺序协作。
+
+| 入口 | 调用关系 |
+| --- | --- |
+| `write(string $str)` | 检查结束状态和文件冲突，跳过空串。两个 Chunk 阶段调用 `writeChunk()`，初始或缓冲模式调用 `writeBuffer()` |
+| `withBody()`、`enableChunk()` | `assertMode()` 检查模式兼容性，两个 Chunk 阶段视为同一模式 |
+| `sendFile()` | 检查生命周期后，`assertMode(MODE_FILE)` 仅接受 `MODE_INITIAL`。路径检查通过后才记录路径并进入 `MODE_FILE`。直接复用现有模式，不增加计数器 |
+| `redirect()`、`setCookie()` | 先通过 `canSetHeaders()` 判断是否还可设置元数据 |
+| 首次有效 Chunk | `requireNative()` → `applyHeaders()` → 设置 `MODE_CHUNK_STARTED` → 原生 `write()`。后续块不再提交元数据 |
+| `__response()` | 取得原生引用后消耗提交机会。按第 4.4 节选择原生 `end()`、`end($content)` 或 `sendfile()`。已开始的 Chunk 跳过 `applyHeaders()` |
+| `detach()` | 仅在未结束且首块元数据尚未应用时调用 `requireNative()` 并尝试分离，成功后移交 |
+
+`setCookie()` 的方法体如下。原生编码器只在本次调用中存在。
+
+```php
+if (!$this->canSetHeaders()) {
+    return false;
+}
+$line = (new \Swoole\Http\Cookie())
+    ->withName($name)->withValue($value)->withExpires($expire)
+    ->withPath($path)->withDomain($domain)->withSecure($secure)
+    ->withHttpOnly($httponly)->withSameSite($samesite)->toString();
+if ($line === false) {
+    return false;
+}
+$this->withAddedHeader('Set-Cookie', $line);
+return true;
+```
+
+### 9.5 分发与 Router
+
+```text
+class Dispatcher
+    private \FastRoute\Dispatcher|false|null $router = null
+    private readonly DispatcherConfig $config
+
+    __construct(DispatcherConfig $config = new DispatcherConfig())
+    getConfig(): DispatcherConfig
+    dispatch(Request $request, Response $response): void
+    protected controllerExecutor(Request $request, Response $response, string $path)
+    protected onException(\Throwable $throwable, Request $request, Response $response)
+
+    private initRouter(): void
+    private resolveRoute(Request $request, Response $response): ?string
+    private resolveController(string $path): ?array
+    private findControllerClass(array $segments): ?string
+
+final class DispatcherConfig extends \EasySwoole\Spl\SplBean
+    protected string $namespacePrefix = ''
+    protected int $maxDepth = 5
+    protected bool $globalMode = false
+    protected bool $pathInfoMode = false
+    protected $httpExceptionHandler = null               // callable|null
+    protected $routerNotFoundCallBack = null             // callable|null
+    protected $methodNotAllowCallBack = null             // callable|null
+
+    restore(array $data = []): static
+    getNamespacePrefix(): string
+    setNamespacePrefix(string $space): static
+    getMaxDepth(): int
+    setMaxDepth(int $depth): static
+    isGlobalMode(): bool
+    setGlobalMode(bool $globalMode): static
+    isPathInfoMode(): bool
+    setPathInfoMode(bool $pathInfoMode): static
+    getHttpExceptionHandler(): ?callable
+    setHttpExceptionHandler(callable $handler): static
+    getRouterNotFoundCallBack(): ?callable
+    setRouterNotFoundCallBack(callable $routerNotFoundCallBack): static
+    getMethodNotAllowCallBack(): ?callable
+    setMethodNotAllowCallBack(callable $call): static
+
+interface AbstractInterface\RouterInterface
+    public static initialize(\FastRoute\RouteCollector $routes, DispatcherConfig $config): void
+```
+
+配置继承 SplBean 的数组构造。其默认赋值绕过 Setter，因此 `restore()` 将已知配置键交给对应 Setter，忽略未知键并返回当前实例。命名空间统一去掉首尾反斜杠。三个可选回调未注册时为 `null`，需要注册时通过 `callable` 参数校验并原样保存。Setter 返回当前实例。业务 Router 是静态注册接口的实现，与配置 Bean 的生命周期无关。
+
+以下为 Dispatcher 内部的初始化方法，`RouterInterface`、`RouterError` 分别从 `AbstractInterface` 和 `Exception` 命名空间导入。
+
+```php
+private function initRouter(): void
+{
+    if ($this->router !== null) {
+        return;
+    }
+
+    $config = $this->config;
+    $class = $config->getNamespacePrefix() . '\\Router';
+    if (!class_exists($class)) {
+        $this->router = false;
+        return;
+    }
+    if (!is_subclass_of($class, RouterInterface::class)) {
+        throw new RouterError("{$class} must implement RouterInterface");
+    }
+
+    $this->router = \FastRoute\simpleDispatcher(
+        static function (\FastRoute\RouteCollector $routes) use ($class, $config): void {
+            $class::initialize($routes, $config);
+        }
+    );
+}
+```
+
+1. `dispatch()` 先执行 `initRouter()`，成功后才进入 `try`。`resolveRoute()` 返回 `null` 即停止，返回路径才调用 `controllerExecutor()`。
+2. `resolveRoute()` 先取得入口路径。无 Router 时直接使用 `NOT_FOUND`，否则按配置计算匹配路径并调用 `$this->router->dispatch($request->getMethod(), $path)`，命中后先调用 `$request->setRouteParams($routeInfo[2])` 再处理目标。三类路由回调共用一次返回值判断。返回给执行器的路径已按第 5.3 节格式化。
+3. `resolveController()` 按第 5.4 节拆分候选路径，`findControllerClass()` 返回首个存在的类名。选定后检查类型与可实例化性，最终返回 `[class-string<Controller>, string]` 或 `null`。后者由执行器设置 404。
+4. 执行器创建一个控制器并调用 `__hook()`。初始化之后的分发异常交给 `onException()`，没有注册处理器时原样抛出。
+
+### 9.6 控制器与反射
+
+```text
+abstract class AbstractInterface\Controller
+    private Request $request
+    private Response $response
+    private ?string $actionName
+    private ?array $json = null
+
+    __construct(Request $request, Response $response, ?string $actionName)
+    __hook()
+    protected request(): Request
+    protected response(): Response
+    protected getActionName(): ?string
+    protected onRequest(?string $action): ?bool
+    protected actionNotFound(?string $action)
+    protected afterAction(?string $actionName): void
+    protected onException(\Throwable $throwable): void
+    protected writeJson($statusCode = 200, $result = null, $msg = null)
+    protected json(): array
+    protected xml($options = LIBXML_NOERROR | LIBXML_NOCDATA, string $className = 'SimpleXMLElement')
+
+abstract class AbstractInterface\REST extends AbstractInterface\Controller
+    __construct(Request $request, Response $response, ?string $actionName)
+
+class ReflectionCache
+    use \EasySwoole\Component\Singleton
+    protected array $classReflection = []
+    protected array $allowMethodReflections = []
+    private const FORBIDDEN_METHODS = [
+        '__construct' => true, '__destruct' => true, '__call' => true,
+        '__callstatic' => true, '__get' => true, '__set' => true,
+        '__isset' => true, '__unset' => true, '__sleep' => true,
+        '__wakeup' => true, '__serialize' => true, '__unserialize' => true,
+        '__tostring' => true, '__invoke' => true, '__set_state' => true,
+        '__clone' => true, '__debuginfo' => true, '__hook' => true,
+        'onrequest' => true, 'afteraction' => true, 'onexception' => true,
+        'actionnotfound' => true, 'request' => true, 'response' => true,
+        'getactionname' => true, 'writejson' => true, 'json' => true,
+        'xml' => true,
+    ]
+
+    getClassReflection(string $class): \ReflectionClass
+    allowMethodReflections(string $class): array
+    allowMethodReflection(string $class, string $method): ?\ReflectionMethod
+```
+
+REST 只在构造时生成实际方法名。普通控制器和 REST 共用 `__hook()`，按 `onRequest($actionName)` → 无参 Action 或 `actionNotFound($actionName)` → `finally` 中的 `afterAction($actionName)` 执行。`onRequest()` 返回 `false` 时跳过中间步骤。XML 每次按传入选项解析。以下为 Controller 内的 JSON 写入方法。
+
+```php
+protected function writeJson($statusCode = 200, $result = null, $msg = null)
+{
+    $response = $this->response();
+    if ($response->isEndResponse()) {
+        return false;
+    }
+
+    $json = json_encode(
+        ['code' => $statusCode, 'result' => $result, 'msg' => $msg],
+        JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR
+    );
+
+    $response->withStatus($statusCode);
+    $response->withHeader('Content-Type', 'application/json;charset=utf-8');
+    return $response->write($json);
+}
+```
+
+### 9.7 通用工具与异常
+
+```text
+class UrlParser
+    @internal static requestPath(?string $path): string
+    static pathInfo($path)
+    static appendQuery(string $url, array $args)
+
+class Utility
+    public static toString(MessageInterface $message, bool $withBody = true): string
+    static headerItemToArray(string $header): array
+
+class Exception\Exception extends \Exception
+class Exception\RouterError extends Exception\Exception
+class Exception\FileException extends \RuntimeException
+```
+
+`Message\Request::getRequestTarget()` 与 Dispatcher 共用 `UrlParser::requestPath()`，只补齐普通路径的前导斜杠。特殊目标 `*` 在调用前单独处理。该方法不调用 `pathInfo()`。异常类直接继承父类构造方法，使用场景见第 3.5、5.2 节。
+
+`Utility` 使用 PSR 的 `MessageInterface`、`RequestInterface` 和 `ResponseInterface`。导出方法只读取接口，不访问原生对象或具体输出模式。
+
+```php
+public static function toString(MessageInterface $message, bool $withBody = true): string
+{
+    $version = $message->getProtocolVersion();
+    if ($message instanceof RequestInterface) {
+        $text = sprintf("%s %s HTTP/%s\r\n", $message->getMethod(), $message->getRequestTarget(), $version);
+    } elseif ($message instanceof ResponseInterface) {
+        $text = sprintf("HTTP/%s %d %s\r\n", $version, $message->getStatusCode(), $message->getReasonPhrase());
+    } else {
+        throw new \InvalidArgumentException('Unsupported HTTP message');
+    }
+
+    foreach ($message->getHeaders() as $name => $values) {
+        foreach ($values as $value) {
+            $text .= "{$name}: {$value}\r\n";
+        }
+    }
+    $text .= "\r\n";
+    if ($withBody) {
+        $text .= (string) $message->getBody();
+    }
+    return $text;
+}
+```
+
+### 9.8 实际调用样例
+
+路由、订单、附件、商品和服务入口五个文件组成独立示例。假设 Composer 已将命名空间 `App` 映射到 `app/`，本机 PHP >= 8.2 且 Swoole >= 6.2.0，`/data/attachments/` 已建好并允许服务进程读写。示例只演示请求与响应，鉴权、大小限制、文件权限和持久化由业务负责。第 9.8.5 节为可选的加解密示例。
+
+#### 9.8.1 注册路由 · `app/HttpController/Router.php`
+
+仅允许注册路径。默认按完整路径匹配，路径变量保存在当前 Request。为每个支持 GET 的资源明确提供 HEAD 元数据处理。商品由 REST 根据真实请求方法选择 Action。 服务入口在首次分发前设置 `globalMode=true`，Router 只设置匹配模式和注册规则。
+
+```php
+<?php
+namespace App\HttpController;
+
+use EasySwoole\Http\AbstractInterface\RouterInterface;
+use EasySwoole\Http\DispatcherConfig;
+use FastRoute\RouteCollector;
+
+final class Router implements RouterInterface
+{
+    public static function initialize(RouteCollector $routes, DispatcherConfig $config): void
+    {
+        $config->setPathInfoMode(false);
+
+        $orders = '/orders/{id:\d+}';
+        $routes->get($orders, '/order/detail');
+        $routes->head($orders, '/order/detailHead');
+
+        $attachment = '/attachments/{key:[a-f0-9]{32}}';
+        $routes->post('/attachments', '/attachment/upload');
+        $routes->get($attachment, '/attachment/download');
+        $routes->head($attachment, '/attachment/downloadHead');
+
+        $routes->get('/export.csv', '/order/export');
+        $routes->head('/export.csv', '/order/exportHead');
+        $routes->addRoute(['GET', 'POST', 'HEAD'], '/products', '/product');
+    }
+}
+```
+
+**可选的默认回调。** 在上述静态方法内按需添加。未注册时使用第 5.1 节的默认处理。这里为路径未命中加上业务标记，方法不匹配时保留 Allow，分发异常时只设置状态码。回调不捕获注册期对象。
+
+```php
+$config->setRouterNotFoundCallBack(
+    static function ($request, $response): void {
+        $response->withStatus(404)->withHeader('X-Route', 'miss');
+    }
+);
+$config->setMethodNotAllowCallBack(
+    static function ($request, $response, array $allowedMethods): void {
+        $response->withStatus(405)->withHeader('Allow', implode(', ', $allowedMethods));
+    }
+);
+$config->setHttpExceptionHandler(
+    static function (\Throwable $error, $request, $response): void {
+        $response->withStatus(500);
+    }
+);
+```
+
+#### 9.8.2 查询与分块导出 · `app/HttpController/Order.php`
+
+路径参数从当前 Request 读取，查询字符串中的同名字段不会替换订单 ID。导出时先设置元数据，再按行发送。原生写入失败时示例停止生产下一行。
+
+```php
+<?php
+namespace App\HttpController;
+
+use EasySwoole\Http\AbstractInterface\Controller;
+
+final class Order extends Controller
+{
+    public function detail(): void
+    {
+        $id = $this->request()->getRouteParam('id');
+        $this->writeJson(200, ['id' => $id], 'ok');
+    }
+
+    public function detailHead(): void
+    {
+        $this->response()->withHeader('Content-Type', 'application/json;charset=utf-8');
+    }
+
+    public function exportHead(): void
+    {
+        $this->response()->withHeader('Content-Type', 'text/csv;charset=utf-8');
+    }
+
+    public function export(): void
+    {
+        $response = $this->response();
+        $response->withHeader('Content-Type', 'text/csv;charset=utf-8');
+        $response->enableChunk();
+        foreach (["id,total\r\n", "42,100.25\r\n", "43,99.00\r\n"] as $row) {
+            if (!$response->write($row)) {
+                break;
+            }
+        }
+    }
+}
+```
+
+#### 9.8.3 上传与下载 · `app/HttpController/Attachment.php`
+
+只接受单个 `attachment` 文件。保存时用服务端生成的键作为文件名，不读取整个请求正文。若业务需要指定权限，在 `moveTo()` 成功后自行设置。下载地址只接受 32 位小写十六进制键。本例将文件选择阶段的不可用统一映射为 404，实际发送结果由最终提交报告。 文件选定后不再调用 `sendFile()`。HEAD 只检查可用性并设置媒体类型，不选择文件输出模式。
+
+```php
+<?php
+namespace App\HttpController;
+
+use EasySwoole\Http\AbstractInterface\Controller;
+use Psr\Http\Message\UploadedFileInterface;
+
+final class Attachment extends Controller
+{
+    private const DIR = '/data/attachments/';
+
+    public function upload(): void
+    {
+        $file = $this->request()->getUploadedFile('attachment');
+        if (!$file instanceof UploadedFileInterface || $file->getError() !== UPLOAD_ERR_OK) {
+            $this->writeJson(400, null, 'Invalid attachment');
+            return;
+        }
+
+        $key = bin2hex(random_bytes(16));
+        $file->moveTo(self::DIR . $key);
+        $this->writeJson(201, ['key' => $key], 'created');
+    }
+
+    public function download(): void
+    {
+        $path = self::DIR . $this->request()->getRouteParam('key');
+        try {
+            $this->response()->sendFile($path);
+        } catch (\RuntimeException $e) {
+            $this->response()->withStatus(404);
+            return;
+        }
+        $this->response()->withHeader('Content-Type', 'application/octet-stream');
+    }
+
+    public function downloadHead(): void
+    {
+        $path = self::DIR . $this->request()->getRouteParam('key');
+        if (!is_file($path) || !is_readable($path)) {
+            $this->response()->withStatus(404);
+            return;
+        }
+        $this->response()->withHeader('Content-Type', 'application/octet-stream');
+    }
+}
+```
+
+#### 9.8.4 REST 商品接口 · `app/HttpController/Product.php`
+
+三个方法共用路径 `/product`。示例只展示解析和回显，假定 POST 提交合法 JSON。
+
+```php
+<?php
+namespace App\HttpController;
+
+use EasySwoole\Http\AbstractInterface\REST;
+
+final class Product extends REST
+{
+    public function GETIndex(): void
+    {
+        $this->writeJson(200, ['items' => []], 'ok');
+    }
+
+    public function POSTIndex(): void
+    {
+        $this->writeJson(201, $this->json(), 'created');
+    }
+
+    public function HEADIndex(): void
+    {
+        $this->response()->withHeader('Content-Type', 'application/json;charset=utf-8');
+    }
+}
+```
+
+#### 9.8.5 可选的请求解密与响应加密 · `app/HttpController/Payment.php`
+
+应用已有 `decrypt()`、`encrypt()` 和 `createPayment()` 时，在 Router 的 `initialize()` 内加一行 `$routes->post('/payments', '/payment/create');`。以下假设业务解密后得到 JSON，支付服务返回可序列化的结果，加密函数返回二进制字符串。业务函数由应用提供。
+
+```php
+<?php
+namespace App\HttpController;
+
+use EasySwoole\Http\AbstractInterface\Controller;
+
+final class Payment extends Controller
+{
+    protected function onRequest(?string $action): ?bool
+    {
+        $raw = (string) $this->request()->getBody();
+        $plain = decrypt($raw);
+        $data = json_decode($plain, true, 512, JSON_THROW_ON_ERROR);
+        $this->request()->withAttribute('paymentData', $data);
+        return true;
+    }
+
+    public function create(): void
+    {
+        $result = createPayment($this->request()->getAttribute('paymentData'));
+        $raw = json_encode($result, JSON_THROW_ON_ERROR);
+        $body = encrypt($raw);
+
+        $response = $this->response();
+        $response->withHeader('Content-Type', 'application/octet-stream');
+        $response->write($body);
+    }
+}
+```
+
+请求正文仍绑定密文流。Action 从 Attribute 取业务数据，先完成业务和加密，再写入密文。加密失败时没有写入成功正文。
+
+#### 9.8.6 原生请求入口 · `server.php`
+
+以下调用展示组件内部接入顺序。每个请求新建 Request 和 Response，Dispatcher 复用已注册的路由。示例只展示正常返回后的提交路径，业务控制器无需自行调用 `__response()`。不在 `finally` 中无条件提交异常中断的响应。
+
+本例在启动服务前创建 Dispatcher，不导入或加载业务 Router 类。请求到达后由各 Worker 首次分发触发注册。
+
+```php
+<?php
+use EasySwoole\Http\Dispatcher;
+use EasySwoole\Http\DispatcherConfig;
+use EasySwoole\Http\Request;
+use EasySwoole\Http\Response;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$dispatcher = new Dispatcher(new DispatcherConfig([
+    'namespacePrefix' => 'App\\HttpController',
+    'maxDepth' => 5,
+]));
+$dispatcher->getConfig()->setGlobalMode(true);
+
+$server = new Swoole\Http\Server('127.0.0.1', 9501);
+$server->on('request', static function (
+    Swoole\Http\Request $incoming,
+    Swoole\Http\Response $outgoing
+) use ($dispatcher): void {
+    $request = new Request($incoming);
+    $response = new Response($outgoing);
+    $dispatcher->dispatch($request, $response);
+    $response->__response();
+});
+$server->start();
+```
+
+#### 9.8.7 请求与预期结果
+
+**reload 对照场景。** 使用支持 Worker 重载的服务模式，保持入口不变。先请求 `GET /orders/42.html`，默认按完整路径匹配，数字规则不接受后缀，返回 404。将业务 Router 里的 `setPathInfoMode(false)` 改为 `setPathInfoMode(true)`，执行 Worker reload。满足第 5.2 节的加载条件且旧 Worker 退出后，再请求同一地址，预期匹配 `/orders/42`，返回 200 和字符串 ID `"42"`。下表仍使用原始配置。
+
+完成 4.x 实现后可在示例项目根目录执行 `php server.php`，再从另一个终端发起请求。以下假设本地存在 `report.pdf`。
+
+```sh
+base=http://127.0.0.1:9501
+curl -i "$base/orders/42?id=9"
+curl -I "$base/orders/42"
+curl -i "$base/orders/0?id=9"
+curl -i -F 'attachment=@report.pdf' "$base/attachments"
+curl -i --no-buffer "$base/export.csv"
+curl -I "$base/export.csv"
+curl -i -X POST "$base/export.csv"
+curl -i "$base/products"
+curl -i -H 'Content-Type: application/json' -d '{"id":7}' "$base/products"
+curl -I "$base/products"
+curl -i -X DELETE "$base/products"
+```
+
+| 请求 | 执行路径 | 可观察结果 |
+| --- | --- | --- |
+| `GET /orders/42?id=9` | Router → Request → `Order::detail()` | 200，`{"code":200,"result":{"id":"42"},"msg":"ok"}` |
+| `GET /orders/0?id=9` | `Order::detail()` | `result.id` 为字符串 `"0"`，查询参数 `id` 仍为 `"9"` |
+| `HEAD /orders/42` | `Order::detailHead()` | 200，返回 JSON 类型，不调用 `detail()`，无正文 |
+| `POST /attachments`，文件字段为 `attachment` | `Attachment::upload()` → `moveTo()` | 201，`result.key` 为本次生成的文件键 |
+| `POST /attachments`，缺少文件 | 上传校验提前返回 | 400，不创建目标文件 |
+| `GET /attachments/{key}`，用上传结果替换占位符 | `Attachment::download()` → 文件提交 | 200，正文与上传文件一致。格式合法但文件不存在时返回 404 |
+| `HEAD /attachments/{key}` | `Attachment::downloadHead()` | 可用时 200 和文件类型，不可用时 404，均不发送文件 |
+| `GET /export.csv` | 精确匹配 → `Order::export()` | 200，依次收到表头和两行 CSV，每行以 CRLF 结尾 |
+| `HEAD /export.csv` | `Order::exportHead()` | 200，返回 CSV 类型，无正文，不执行导出 |
+| `POST /export.csv` | 方法不匹配 | 405，`Allow: GET, HEAD`，与注册方法一致 |
+| `GET /export` | 路由未命中 | 404，未开启路径格式化，且不回退到控制器 |
+| `GET /products` | `Product::GETIndex()` | 200，`result.items` 为 `[]` |
+| `POST /products`，正文 `{"id":7}` | `Product::POSTIndex()` | 201，`result.id` 为 7 |
+| `HEAD /products` | `Product::HEADIndex()` | 200，返回 JSON 类型，无正文 |
+| `DELETE /products` | 方法不匹配 | 405，本例为 `Allow: POST, GET, HEAD`，按 FastRoute 返回顺序保序去重 |
+| 可选的 `POST /payments` | `Payment::onRequest()` → `Payment::create()` | 成功时返回二进制密文，原请求 Body 未被替换 |
+
+#### 9.8.8 Cookie 与消息审计
+
+下面的缓冲响应可以脱离服务器构造。两次调用均成功时，`getHeader('Set-Cookie')` 依次返回下面两条字段值。示例使用虚构凭据。
+
+```php
+use EasySwoole\Http\Response;
+use EasySwoole\Http\Utility;
+
+$response = new Response();
+$response->withStatus(200, 'OK');
+$response->setCookie('sid', 'a b+c', secure: true, httponly: true, samesite: 'Lax');
+$response->setCookie('uid', '42', path: '/shop');
+$response->withHeader('Content-Type', 'text/plain');
+$response->write('OK');
+
+$headers = Utility::toString($response, withBody: false);
+$full = Utility::toString($response); // $headers . 'OK'
+```
+
+```http
+HTTP/1.1 200 OK
+Set-Cookie: sid=a+b%2Bc; path=/; secure; HttpOnly; SameSite=Lax
+Set-Cookie: uid=42; path=/shop
+Content-Type: text/plain
+
+OK
+```
+
+另建一个响应，沿用上面的导入。第一条指示浏览器删除站点根路径下的 sid，第二条保存字符 0。
+
+```php
+$response = new Response();
+$response->setCookie('sid');
+$response->setCookie('counter', '0');
+$lines = $response->getHeader('Set-Cookie');
+// sid=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT; Max-Age=0; path=/
+// counter=0; path=/
+```
+
+如需在第 9.8.6 节的服务入口采集审计信息，在文件顶部导入 `EasySwoole\Http\Utility`，用下列代码替换原有的单次提交。示例展示正常返回路径，日志系统自行决定脱敏、存储和异常处理。
+
+```php
+$accepted = $response->__response();
+$audit = [
+    'request' => Utility::toString($request, withBody: false),
+    'response' => Utility::toString($response, withBody: false),
+    'selectedFile' => $response->getSendFile(),
+    'chunkEnabled' => $response->isChunk(),
+    'commitResult' => $accepted,
+];
+```
+
+- 上传时仅导出首行和头。开启正文可能记录完整文件字节，也可能暴露临时路径。
+- 选择 `/data/attachments/report.pdf` 后，`selectedFile` 保留该路径。若提交前设置 304，组件跳过原生 `sendfile()`，`commitResult` 表示空响应的提交结果。允许正文时若原生 `sendfile()` 返回 `false`，提交结果为 `false`，不会重发。
+- 调用 `enableChunk()` 后即使未写出任何块，`chunkEnabled` 仍为 `true`，`selectedFile` 为 `null`。最终提交成功不能证明每块写入成功或客户端已收齐数据。
