@@ -46,10 +46,10 @@
 | 分发异常 | Router 初始化失败直接传播。请求处理阶段未注册 `setHttpExceptionHandler()` 时，默认 `Dispatcher::onException()` 原样抛出异常，不再设置 500 或输出堆栈。需要自定义错误响应时显式注册处理器 |
 | 路由未命中 | 方法不匹配默认按 FastRoute 列表生成 `Allow`，返回 405，不回退同名控制器。开启 `globalMode` 时，路径未命中默认返回 404，未定义 Router 也遵循同一规则。已配置对应回调时由回调负责处理，见第 5.1 节。方法不匹配回调增加第三个参数 `array $allowedMethods`。仅允许注册路径时启用 `globalMode` 并检查自定义回调 |
 | Controller | 移除控制器 Forward。只返回路径的 Action 可能得到空响应。保留 Router 路径映射。路径段 `0` 不再当作空，默认策略排除与框架 `Controller` 基类方法同名的方法和所有 `__` 开头的方法，原有 `__custom()` 等业务入口需改名。默认入口与路由映射找不到有效控制器时统一返回 404。定位不再忽略 Action 之后的路径段，动态参数须显式注册路由 |
-| 控制器参数 | `__hook(): void` 不接收参数，也不传回 Action 的结果。重写时同步调整签名。移除 Action 和 `onRequest()` 的额外参数数组。默认策略只调用无必填参数的 Action，`onRequest()` 只接收方法名。路径变量从 Request 读取，业务数据通过请求属性或当前协程 Context 传递 |
+| 控制器参数 | `Controller::__hook(): void` 改为 `final`，不接收参数、不传回 Action 结果。移除子类对 `__hook()` 的重写，执行策略迁移到 `__executeAction()`。默认策略只调用无必填参数的 Action，`onRequest()` 只接收最终方法名。路径变量从 Request 读取，业务数据通过请求属性或当前协程 Context 传递 |
 | 反射与 Action | `ReflectionCache` 改为 final，`getInstance()->getClassReflection($class)` 改用 `ReflectionCache::getClassReflection($class)`。移除 `allowMethodReflections()` 和 `allowMethodReflection()`。默认入口集合用 `ActionCache::getActions($class)` 查询，具体方法反射由 `ReflectionClass` 获取 |
-| 自定义执行策略 | 需要自行识别方法或传参的控制器重写 `protected __executeAction(?string $action): void`。使用基类 `__hook()` 时，提前返回或抛出异常均执行 `afterAction()`，检查原有预处理和收尾逻辑 |
-| 缺失 Action 与 REST | 默认 `actionNotFound()` 只设置 404，不再写入包含类名和方法名的 JSON。需要错误正文时重写该钩子。移除 REST 的占位 `index()`，直接调用或通过 `parent::index()` 进入缺失处理的代码改为显式调用 `actionNotFound('index')` |
+| 自定义执行策略 | 识别入口、前置处理和参数绑定统一放在 `protected __executeAction(?string $action): void`。提前返回、未命中或抛错时，基类仍执行一次 `afterAction()`。迁移时移除重复的异常处理和收尾调用 |
+| 缺失 Action 与 REST | 默认 `actionNotFound()` 只设置 404，不再写入包含类名和方法名的 JSON。需要错误正文时重写该钩子。移除 REST 的占位 `index()`，直接调用或通过 `parent::index()` 进入缺失处理的代码改为调用 `$this->actionNotFound($this->getActionName())`，保留 REST 最终方法名 |
 | Header | 名称忽略大小写，保留首次写入的拼写。不同拼写的同名字段不再独立，追加用 `withAddedHeader()`，替换用 `withHeader()`。多值按传入顺序返回从 0 开始的列表，不保留值数组的键。显式字段不按响应状态过滤，业务自行保证字段与最终状态一致。具体 Response 继续默认提供 `Server: EasySwoole` |
 | XML 与多值头 | `xml()` 每次重新解析，复用结果请保存局部变量。`getHeaderLine()` 改用逗号和空格拼接，依赖分号拆分的代码改用 `getHeader()` |
 | 消息文本 | 移除 Request 和 Response 的 `__toString()`。改用 `Utility::toString($message)`，仅记录首行与头时传 `withBody: false`。所有多值头逐值分行，缺失 Host 不补。上传正文可能包含文件字节或临时路径 |
@@ -321,7 +321,7 @@ public function getUploadedFile($name)
 | `write($data)` | 先检查生命周期，再检查文件冲突。空串成功且不选模式、不提交头。`'0'` 是有效正文。非空写入走已选 Chunk，否则选择缓冲。未绑定流时追加字符串，已有流时按当前游标写入 |
 | `redirect()` | 允许修改元数据时设置状态码和 `Location`，保留当前输出模式和内容，不创建流、不立即结束响应 |
 | `enableChunk(): void` | 单向选择 Chunk，可写期间重复启用幂等。启用本身不提交元数据，不提供关闭或切换入口 |
-| `sendFile($path)` | 仅未结束的初始模式允许选择。已选文件时再次调用直接抛 `LogicException`，同一路径也不例外，不检查新路径、不改变原选择。首次空路径抛 `InvalidArgumentException`，非可读普通文件抛 `RuntimeException`。检查失败仍为初始模式 |
+| `sendFile($path)` | 仅未结束的初始模式允许选择整份文件。已选文件时再次调用直接抛 `LogicException`，同一路径也不例外，不检查新路径、不改变原选择。首次空路径抛 `InvalidArgumentException`，非可读普通文件抛 `RuntimeException`。检查失败仍为初始模式 |
 
 先检查生命周期，再判断模式。跨模式调用在切换前抛 `LogicException`。两种 Chunk 阶段属于同一输出模式，重复启用不会退回首块之前。`redirect()` 与 `setCookie()` 共用元数据可写判断，结束或首块锁定后按第 4.2 节返回 `false`。原生 [redirect()](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_response.cc#L1976-L1999) 会立即结束响应，组件不调用它。
 
@@ -459,6 +459,8 @@ private function statusAllowsBody(): bool
 ```
 
 **缓冲和文件。** `sendFile()` 在初始模式下用 `is_file()` 和 `is_readable()` 检查可读普通文件，调用方可当场捕获异常。检查不保证文件持续有效。最终提交才按状态码决定是否读取缓冲流或调用原生 `sendfile()`。204、205、304 跳过正文，应用消息中的元数据后调用一次无参数 `end()`。
+
+**下载范围。** `sendFile($path)` 只选择整份文件。组件不解析 `Range`、不自动生成 206 或 `Content-Range`。业务需要部分下载时自行处理范围及响应，直接操作原生响应时遵循第 2 节的接管约定。
 
 **Chunk。** 通过第 4.1 节的可写检查后，按下列顺序处理。首次有效块指锁定前遇到的第一个非空且状态码允许正文的块，`'0'` 也是有效块。
 
@@ -739,16 +741,19 @@ final class Router implements RouterInterface
 
 **子控制器与 Action 同名。** 假设同时存在 `User\Detail::index()` 与 `User::detail()`。直接访问 `/user/detail` 和将 `/profile` 映射到 `/user/detail` 均优先执行 `User\Detail::index()`。映射字符串指定路径，遵循相同的类优先顺序。业务需要区分两个入口时，应避免路径重名。 例如后来新增 `User\Detail` 类，已有 `/profile` 映射也会转向该类。组件不记录曾经解析到的类或方法。
 
-**逻辑 Action 与实际方法名。** Dispatcher 只选逻辑 Action。普通 Controller 直接使用该名称，REST 在构造时按真实请求方法拼接 `$request->getMethod() . ucfirst($actionName)`。生命周期钩子和 `actionNotFound()` 接收最终名称。下表假设已选中 User 控制器。
+**构造时确定最终方法名。** Dispatcher 传入逻辑 Action，例如 `detail`。普通 Controller 直接保存该名称。REST 先根据真实请求方法生成 `GETDetail` 等名称，再传给父构造函数。父类只保存一份最终名称，`getActionName()` 直接返回该值。执行策略、默认 Action 查找和各钩子使用同一名称，不再拼接方法前缀。下表假设已选中 User 控制器。
 
 | 请求 | 普通 Controller | REST |
 | --- | --- | --- |
 | `GET /user` | `index()` | `GETIndex()` |
 | `POST /user` | `index()` | `POSTIndex()` |
 | `GET /user/detail` | `detail()` | `GETDetail()` |
+| `POST /user/detail` | `detail()` | `POSTDetail()` |
 | `GET /user/0` | `actionNotFound('0')` | 尝试 `GET0()`，未找到则调用 `actionNotFound('GET0')` |
 
 若 `Admin\User::onRequest('edit')` 返回 `false`，则跳过 `edit()`，仍执行一次 `afterAction('edit')`。
+
+对 REST 控制器发起 `GET /user/detail` 时，`onRequest('GETDetail')`、`GETDetail()` 和 `afterAction('GETDetail')` 内调用 `getActionName()` 均得到 `GETDetail`。若前置处理拒绝请求，跳过 Action，仍以 `GETDetail` 收尾。若放行但方法不存在，则调用 `actionNotFound('GETDetail')`，收尾名称不变。
 
 **缺失 Action。** 已进入控制器且允许执行时，未找到可调用方法才进入 `actionNotFound($action)`。默认实现只调用 `$this->response()->withStatus(Status::CODE_NOT_FOUND)`，不生成正文、不清空已有输出、不提前提交。重写钩子时由业务决定响应，`afterAction()` 仍在 `finally` 中执行。已经提交的元数据无法改写。
 
@@ -827,14 +832,14 @@ final class Article extends Controller
 - 只以框架 `Controller` 为保留名称的来源。业务父类新增的公开方法仍按默认规则筛选。基类的 private 方法名也会被保留，新增框架内部辅助方法优先使用 `__` 前缀，避免占用业务名称。
 - `ReflectionCache` 独立提供类反射，便于自定义策略复用而不引入默认 Action 规则。`ActionCache` 单独维护默认集合，避免将方法筛选耦合到控制器生命周期。两个静态缓存均只保存类级信息，不持有控制器实例、请求、响应、用户权限或执行结果。方法反射只在扫描时临时使用。无需按请求清理或监听 reload。
 
-**生命周期。** `Controller::__hook()` 取得方法名后调用 `__executeAction($action)`，在 `finally` 中执行一次 `afterAction($action)`。`__hook()` 保持可重写，通常只需替换执行策略。执行策略包含前置处理，基类不在 `__hook()` 中提前调用 `onRequest()`。
+**生命周期。** `final public function __hook(): void` 直接读取父类构造时保存的私有 `$actionName`，调用 `__executeAction($action)`，在 `finally` 中执行一次 `afterAction($action)`。`getActionName()` 是供业务读取名称的受保护方法，不参与分发。需要自定义命名时，在构造阶段将最终名称传给父类，不能靠重写取值方法改变分发目标。执行策略负责前置处理，基类不在 `__hook()` 中提前调用 `onRequest()`。
 
 - 默认 `__executeAction()` 每次先执行 `onRequest($action)`。返回 `false` 时直接结束。放行后按实际方法名查询 `ActionCache`，命中则无参调用，名称为 `null` 或未命中则调用 `actionNotFound($action)`。REST 只改变实际方法名。
 - 上述业务步骤抛出的异常交给 `Controller::onException()`。默认实现直接 `throw $throwable`。重写后正常返回表示该异常已处理，继续抛出则由 Dispatcher 按第 5.1 节处理。`afterAction()` 自身抛出的异常也交给控制器钩子，不递归处理钩子自身的异常。
 
 **两次独立异常。** `__executeAction()` 和 `afterAction()` 分别捕获异常，收尾始终只执行一次。若 Action 抛出 A、收尾抛出 B，`onException()` 依次收到 A、B。默认都重新抛出时，Dispatcher 收到 B，原先传播中的 A 可通过异常链取得。若 A 已被处理，B 独立处理。组件不合并异常，不自动追加第二份错误响应。
 
-**自定义入口。** 子类可重写 `__executeAction()`，自行决定入口集合、参数解析、鉴权、钩子顺序和调用方式。完全接管时无需调用父实现，默认 Action 集合不会自动构建，`onRequest()` 和 `actionNotFound()` 也由子类按需调用。例如注解控制器可能先识别方法、解析注解和准备上下文，再执行前置鉴权。固定提前调用会让鉴权拿不到这些数据，额外补调又可能重复执行。依赖父类鉴权的策略必须自行安排调用并遵守 `false` 的中止语义。只执行明确允许的方法，不直接以请求提供的名称动态调用。异常传播和最终收尾仍由基类 `__hook()` 负责。
+**自定义入口。** `__executeAction()` 是替换 Action 执行策略的唯一入口。子类可自行筛选方法、准备上下文、安排鉴权和绑定参数。完全接管时无需调用父实现或查询 `ActionCache`。需要沿用 `onRequest()` 时显式调用一次并遵守 `false` 的中止语义，未命中时可调用 `actionNotFound()`。只执行明确允许的方法。基类统一处理向外传播的异常与收尾，子类不再手动调用 `afterAction()`。未匹配到控制器时不会进入这套生命周期。
 
 **Action 示例。** 业务父类 `BaseUser` 提供 `public function profile(): void`。子类 `User` 声明公开实例方法 `detail()`、`__custom()` 和静态方法 `build()`，并将基类的 `json()` 重写为 `public function JSON(): array`。默认集合只包含 `profile` 和 `detail`。`/user/profile` 执行继承的业务方法，`/user/JSON` 和 `/user/__custom` 默认返回 404。
 
@@ -926,9 +931,9 @@ Set-Cookie: b=2
 | 配置与 reload | 构造参数、`getConfig()` 和静态注册共享配置。首个请求也使用注册完成后的策略。父进程未加载业务类时，新 Worker 首次分发重新发现并编译路由 |
 | 控制器路径 | 两种模式回退时均将 `/a/b.html` 和 `/a/b.php` 定位到 `/a/b`。多点路径 `/a/b.v1.html` 只去掉 `.html`。固定和回调映射各自按新目标格式化一次，不改写原 URI |
 | 路由结果 | 专用回调保留传入形式和对象身份，初始化期间传 `null` 后恢复对应默认行为，同名字符串在 FastRoute 中作为路径。两种 `globalMode` 和 `pathInfoMode` 下，命中固定目标 `''` 均按分发异常处理，`'/'` 和 `'0'` 均有效。路由回调无返回值、返回空串或布尔值均停止分发。请求处理阶段有异常处理器时忽略其返回值，未注册时原样抛出异常，不自动写入错误响应。普通路径未命中按第 5.1 节处理，星号不回退控制器。方法不匹配时默认 405 携带 `Allow`，自定义回调收到相同方法列表并接管响应 |
-| 控制器 | 完整消费路径，所有入口找不到有效控制器时均返回 404。缺失 Action 默认只设 404，REST 缺少方法不回退普通入口。超深路径不触发控制器类加载，非法类名段不影响末段作为 Action。一次分发最多执行一个独立控制器实例。`__hook()` 无参，默认策略无参调用 Action，REST 按最终方法名调用钩子。默认入口排除 `__` 前缀和生命周期钩子，Action 与 `afterAction()` 的异常分别交给 `onException()`，`__hook(): void` 不保留返回值，默认重新抛出业务异常 |
+| 控制器 | 完整消费路径，所有入口找不到有效控制器时均返回 404。缺失 Action 默认只设 404，REST 缺少方法不回退普通入口。超深路径不触发控制器类加载，非法类名段不影响末段作为 Action。一次分发最多执行一个独立控制器实例。`__hook()` 为 `final` 且无参，默认策略无参调用 Action。REST 对相同逻辑名称按请求方法分别生成 `GETDetail` 和 `POSTDetail`。验证 `getActionName()` 与执行策略、钩子及缺失处理的名称一致，`'0'` 可定位 `GET0`。默认入口排除 `__` 前缀和生命周期钩子，Action 与 `afterAction()` 的异常分别交给 `onException()`，`__hook(): void` 不保留返回值，默认重新抛出业务异常 |
 | Action 缓存 | 默认策略下同一具体类复用方法名集合，父子类互不覆盖。基类方法改为公开或改变大小写后仍被排除，业务父类的合格方法仍可调用。空集合不重复扫描，未命中的任意方法名不写入缓存。REST 用实际方法名查表。即使已命中缓存，下一个请求仍先执行自己的 `onRequest()` |
-| 自定义执行 | 覆盖 `__executeAction()` 后自行决定是否及何时调用 `onRequest()`，基类不重复调用。可直接调用有参方法，无需查询默认 Action 集合。提前返回或抛错时仍由基类执行一次收尾 |
+| 自定义执行 | 覆盖 `__executeAction()` 后自行决定是否及何时调用 `onRequest()`，基类不重复调用。可直接调用有参方法，无需查询默认 Action 集合。提前返回、未命中或抛错时仍由基类执行一次收尾 |
 | 消息构造 | 传入第三方 URI 和流后，`getUri()` 和 `getBody()` 分别返回传入的实例。显式传流不触发 `createBody()`，未传时仍延迟创建 |
 | 消息与工具 | Header 忽略大小写，关联键和稀疏下标按值顺序归一为列表。追加、替换、删除和重新写入后，导出与提交均从同一集合取值，显式字段不随状态码过滤。具体响应默认包含 `Server: EasySwoole`。相对 URI、显式请求目标、Host 和多条 Set-Cookie 保留各自语义。`appendQuery()` 保留相对引用，按 PHP 数组语义以新参数覆盖旧值。`getHeaderLine()` 用逗号和空格拼接，导出时逐值分行。XML 每次独立解析，JSON 保留数组缓存。元数据访问不隐式序列化正文 |
 | 消息审计 | 关闭正文不创建流，不补 Host。上传时保留扩展提供的正文，不重建原文。两次设置 Cookie 后查询、文本、提交均保留两条，移除后均无该字段。文件及分块模式不复制载荷 |
@@ -1598,7 +1603,7 @@ abstract class AbstractInterface\Controller
     private ?string $actionName
     private ?array $json = null
     __construct(Request $request, Response $response, ?string $actionName)
-    __hook(): void
+    final public __hook(): void
     protected __executeAction(?string $action): void
     protected request(): Request
     protected response(): Response
@@ -1660,12 +1665,40 @@ public static function getActions(string $class): array
 }
 ```
 
-Controller 导入 `EasySwoole\Http\ActionCache`。默认 `onException()` 直接重新抛出异常。REST 在构造时确定最终方法名，沿用以下执行流程。
+**构造与取值。** 以下两个方法属于 Controller。控制器只保存最终方法名，`getActionName()` 不读取 Request 或重新计算名称。
 
 ```php
-public function __hook(): void
+public function __construct(Request $request, Response $response, ?string $actionName)
 {
-    $action = $this->getActionName();
+    $this->request = $request;
+    $this->response = $response;
+    $this->actionName = $actionName;
+}
+
+protected function getActionName(): ?string
+{
+    return $this->actionName;
+}
+```
+
+**REST 构造。** 仅在传给父类前拼接一次。正常分发的默认入口由 Dispatcher 传入 `'index'`。手动构造传入 `null` 或空串时原样保留，按缺失 Action 处理。`'0'` 是有效名称。
+
+```php
+public function __construct(Request $request, Response $response, ?string $actionName)
+{
+    if ($actionName !== null && $actionName !== '') {
+        $actionName = $request->getMethod() . ucfirst($actionName);
+    }
+    parent::__construct($request, $response, $actionName);
+}
+```
+
+**统一执行。** Controller 导入 `EasySwoole\Http\ActionCache`。默认 `onException()` 直接重新抛出异常。REST 继承同一执行流程。
+
+```php
+final public function __hook(): void
+{
+    $action = $this->actionName;
     try {
         $this->__executeAction($action);
     } catch (\Throwable $error) {
@@ -1892,7 +1925,7 @@ final class Attachment extends Controller
 
 #### 9.8.4 REST 商品接口 · `app/HttpController/Product.php`
 
-GET 和 POST共用路径 `/product`。示例只展示解析和回显，假定 POST 提交合法 JSON。
+外部地址 `GET /products` 和 `POST /products` 都映射到 `/product`。Dispatcher 传入 `index`，REST 分别将 `GETIndex` 和 `POSTIndex` 传给 Controller。示例只展示解析和回显，假定 POST 提交合法 JSON。
 
 ```php
 <?php
@@ -1904,11 +1937,13 @@ final class Product extends REST
 {
     public function GETIndex(): void
     {
+        // $this->getActionName() === 'GETIndex'
         $this->writeJson(200, ['items' => []], 'ok');
     }
 
     public function POSTIndex(): void
     {
+        // $this->getActionName() === 'POSTIndex'
         $this->writeJson(201, $this->json(), 'created');
     }
 }
@@ -2217,4 +2252,4 @@ final class Invoice extends Controller
 | `detail()` 抛出异常 | 交给 `onException()`，默认重新抛出，离开控制器前执行一次 `afterAction()` |
 | `detail()` 与 `afterAction()` 先后抛出 A 和 B | 基类分别调用 `onException()`，默认向外传播 B，A 保留在异常链中 |
 
-以上路径都不调用 `parent::__executeAction()`，不会为 Invoice 建立默认 Action 集合。Dispatcher 仍可复用类反射检查可实例化性。
+以上路径都不调用 `parent::__executeAction()`，不会为 Invoice 建立默认 Action 集合。Dispatcher 仍可复用类反射检查可实例化性。 即使前置处理拒绝、参数缺失或 Action 抛错，Invoice 也无需自行调用 `afterAction()`。
