@@ -1,27 +1,27 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午3:20
- */
 
 namespace EasySwoole\Http\Message;
 
-
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Message\StreamInterface;
+use Psr\Http\Message\UriInterface;
 
 class ServerRequest extends Request implements ServerRequestInterface
 {
-    private $attributes = [];
-    private $cookieParams = [];
-    private $parsedBody = [];
-    private $queryParams = [];
-    private $serverParams;
-    private $uploadedFiles = [];
-    function __construct($method = 'GET', Uri|null $uri = null, array|null $headers = null, Stream|null $body = null, $protocolVersion = '1.1',$serverParams = [])
-    {
-        $this->serverParams = $serverParams;
+    private array $cookies = [];
+    private array $query = [];
+    private array $attributes = [];
+    private mixed $parsedBody = [];
+    private ?array $uploadedFiles = null;
+
+    public function __construct(
+        $method = 'GET',
+        ?UriInterface $uri = null,
+        ?array $headers = null,
+        ?StreamInterface $body = null,
+        $protocolVersion = '1.1',
+        private $serverParams = []
+    ) {
         parent::__construct($method, $uri, $headers, $body, $protocolVersion);
     }
 
@@ -32,105 +32,74 @@ class ServerRequest extends Request implements ServerRequestInterface
 
     public function getCookieParams($name = null)
     {
-        if($name === null){
-            return $this->cookieParams;
-        }else{
-            if(isset($this->cookieParams[$name])){
-                return $this->cookieParams[$name];
-            }else{
-                return null;
-            }
-        }
-
+        return $name === null ? $this->cookies : ($this->cookies[$name] ?? null);
     }
 
     public function withCookieParams(array $cookies)
     {
-        $this->cookieParams = $cookies;
+        $this->cookies = $cookies;
         return $this;
     }
 
-    function addCookieParams(array $cookies)
+    public function addCookieParams(array $cookies)
     {
-        $this->cookieParams = $cookies + $this->cookieParams;
+        $this->cookies = $cookies + $this->cookies;
         return $this;
     }
 
     public function getQueryParams()
     {
-        return $this->queryParams;
+        return $this->query;
     }
 
-    public function getQueryParam($name){
-        $data = $this->getQueryParams();
-        if(isset($data[$name])){
-            return $data[$name];
-        }else{
-            return null;
-        }
+    public function getQueryParam($name)
+    {
+        return $this->query[$name] ?? null;
     }
 
     public function withQueryParams(array $query)
     {
-        $this->queryParams = $query;
+        $this->query = $query;
         return $this;
     }
 
-    function addQueryParams(array $query)
+    public function addQueryParams(array $query)
     {
-        $this->queryParams = $query + $this->queryParams;
+        $this->query = $query + $this->query;
         return $this;
     }
 
-    public function getUploadedFiles()
+    public function getRequestParam(...$key)
     {
-        return $this->uploadedFiles;
-    }
-
-    /*
-     * 适配二维数组方式上传
-     */
-    public function getUploadedFile($name)
-    {
-        if(isset($this->uploadedFiles[$name])){
-            return $this->uploadedFiles[$name];
-        }else{
-            return null;
+        $post = $this->parsedBody ?? [];
+        if (!$key) {
+            return $post + $this->query;
         }
-    }
-
-    /**
-     * @param array $uploadedFiles must be array of UploadFile Instance
-     * @return ServerRequest
-     */
-    public function withUploadedFiles(array $uploadedFiles)
-    {
-        $this->uploadedFiles = $uploadedFiles;
-        return $this;
+        $result = [];
+        foreach ($key as $name) {
+            $value = array_key_exists($name, $post) ? $post[$name] : ($this->query[$name] ?? null);
+            if (count($key) === 1) {
+                return $value;
+            }
+            $result[$name] = $value;
+        }
+        return $result;
     }
 
     public function getParsedBody($name = null)
     {
-        if($name !== null){
-            if(isset($this->parsedBody[$name])){
-                return $this->parsedBody[$name];
-            }else{
-                return null;
-            }
-        }else{
-            return $this->parsedBody;
-        }
-    }
-
-    function addParsedBody(array $data)
-    {
-        $this->parsedBody = $data + $this->parsedBody;
-        return $this;
+        return $name === null ? $this->parsedBody : ($this->parsedBody[$name] ?? null);
     }
 
     public function withParsedBody($data)
     {
         $this->parsedBody = $data;
+        return $this;
+    }
+
+    public function addParsedBody(array $data)
+    {
+        $this->parsedBody = $data + ($this->parsedBody ?? []);
         return $this;
     }
 
@@ -141,16 +110,7 @@ class ServerRequest extends Request implements ServerRequestInterface
 
     public function getAttribute($name, $default = null)
     {
-        if (false === array_key_exists($name, $this->attributes)) {
-            return $default;
-        }
-        return $this->attributes[$name];
-    }
-
-    function addAttributes(array $attributes)
-    {
-        $this->attributes = $attributes + $this->attributes;
-        return $this;
+        return array_key_exists($name, $this->attributes) ? $this->attributes[$name] : $default;
     }
 
     public function withAttribute($name, $value)
@@ -159,12 +119,36 @@ class ServerRequest extends Request implements ServerRequestInterface
         return $this;
     }
 
+    public function addAttributes(array $attributes)
+    {
+        $this->attributes = $attributes + $this->attributes;
+        return $this;
+    }
+
     public function withoutAttribute($name)
     {
-        if (false === array_key_exists($name, $this->attributes)) {
-            return $this;
-        }
         unset($this->attributes[$name]);
         return $this;
+    }
+
+    public function getUploadedFiles()
+    {
+        return $this->uploadedFiles ??= $this->createUploadedFiles();
+    }
+
+    public function getUploadedFile($name)
+    {
+        return $this->getUploadedFiles()[$name] ?? null;
+    }
+
+    public function withUploadedFiles(array $uploadedFiles)
+    {
+        $this->uploadedFiles = $uploadedFiles;
+        return $this;
+    }
+
+    protected function createUploadedFiles(): array
+    {
+        return [];
     }
 }

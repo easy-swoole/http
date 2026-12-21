@@ -1,38 +1,31 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午11:02
- */
 
 namespace EasySwoole\Http;
-
 
 use EasySwoole\Http\Message\Uri;
 
 class UrlParser
 {
-    public static function pathInfo($path)
+    /** @internal */
+    public static function requestPath(?string $path): string
     {
-        $basePath = dirname($path);
-        $info = pathInfo($path);
-        if($info['filename'] != 'index'){
-            if($basePath == '/'){
-                $basePath = $basePath.$info['filename'];
-            }else{
-                $basePath = $basePath.'/'.$info['filename'];
-            }
-        }
-        return $basePath;
+        return ($path[0] ?? '') === '/' ? $path : '/' . $path;
     }
 
-    static function appendQuery(string $url,array $args)
+    public static function pathInfo($path)
+    {
+        $base = dirname($path);
+        $filename = pathinfo($path, PATHINFO_FILENAME);
+        if ($filename === 'index') {
+            return $base;
+        }
+        return rtrim($base, '/') . '/' . $filename;
+    }
+
+    public static function appendQuery(string $url, array $args)
     {
         $uri = new Uri($url);
-        parse_str($uri->getQuery(),$query);
-        $query = $args + $query;
-        $uri->withQuery(http_build_query($query));
-        return $uri->__toString();
+        parse_str($uri->getQuery(), $query);
+        return (string) $uri->withQuery(http_build_query($args + $query));
     }
 }

@@ -77,4 +77,24 @@ class RequestMessageTest extends TestCase
 
         $this->assertSame(['new.example'], $request->getHeader('host'));
     }
+
+    public function testThirdPartyInterfacesAndExplicitHostArePreserved(): void
+    {
+        $uri = $this->createStub(\Psr\Http\Message\UriInterface::class);
+        $uri->method('getHost')->willReturn('example.com');
+        $uri->method('getPort')->willReturn(8443);
+        $uri->method('getPath')->willReturn('0');
+        $uri->method('getQuery')->willReturn('0');
+        $stream = $this->createStub(\Psr\Http\Message\StreamInterface::class);
+        $request = new \EasySwoole\Http\Message\ServerRequest(uri: $uri, body: $stream);
+        $this->assertSame($uri, $request->getUri());
+        $this->assertSame($stream, $request->getBody());
+        $this->assertSame('/0?0', $request->getRequestTarget());
+        $this->assertSame('example.com:8443', $request->getHeaderLine('host'));
+        $explicit = new Request(uri: $uri, headers: ['host' => '0']);
+        $explicit->withUri($uri, true);
+        $this->assertSame(['host' => ['0']], $explicit->getHeaders());
+        $this->assertSame('0', $explicit->withRequestTarget('0')->getRequestTarget());
+        $this->assertSame('/0?0', $explicit->withRequestTarget('')->getRequestTarget());
+    }
 }

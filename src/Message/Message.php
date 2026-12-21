@@ -1,32 +1,23 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午2:58
- */
 
 namespace EasySwoole\Http\Message;
-
 
 use Psr\Http\Message\MessageInterface;
 use Psr\Http\Message\StreamInterface;
 
 class Message implements MessageInterface
 {
-    private $protocolVersion = '1.1';
-    private $headers = [];
-    private $body;
+    private array $headers = [];
+    private array $headerNames = [];
 
-    function __construct(array|null $headers = null,Stream|null $body = null,$protocolVersion = '1.1')
-    {
-        if($headers != null){
-            $this->headers = $headers;
+    public function __construct(
+        ?array $headers = null,
+        private ?StreamInterface $body = null,
+        private $protocolVersion = '1.1'
+    ) {
+        foreach ($headers ?? [] as $name => $value) {
+            $this->storeHeader((string) $name, $value, true);
         }
-        if($body != null){
-            $this->body = $body;
-        }
-        $this->protocolVersion = $protocolVersion;
     }
 
     public function getProtocolVersion()
@@ -36,9 +27,6 @@ class Message implements MessageInterface
 
     public function withProtocolVersion($version)
     {
-        if($this->protocolVersion === $version){
-            return $this;
-        }
         $this->protocolVersion = $version;
         return $this;
     }
@@ -50,60 +38,58 @@ class Message implements MessageInterface
 
     public function hasHeader($name)
     {
-        return array_key_exists($name,$this->headers);
+        $lower = strtolower($name);
+        return isset($this->headers[$this->headerNames[$lower] ?? $lower]);
     }
 
     public function getHeader($name)
     {
-        if(array_key_exists($name,$this->headers)){
-            return $this->headers[$name];
-        }else{
-            return array();
-        }
+        $lower = strtolower($name);
+        return $this->headers[$this->headerNames[$lower] ?? $lower] ?? [];
     }
 
     public function getHeaderLine($name)
     {
-        if(array_key_exists($name,$this->headers)){
-            return implode("; ",$this->headers[$name]);
-        }else{
-            return '';
-        }
+        return implode(', ', $this->getHeader($name));
     }
 
     public function withHeader($name, $value)
     {
-        if(!is_array($value)){
-            $value = [$value];
-        }
-        if(isset($this->headers[$name]) &&  $this->headers[$name] === $value){
-            return $this;
-        }
-        $this->headers[$name] = $value;
+        $this->storeHeader($name, $value, false);
         return $this;
     }
 
     public function withAddedHeader($name, $value)
     {
-        if(!is_array($value)){
-            $value = [$value];
-        }
-        if(isset($this->headers[$name])){
-            $this->headers[$name] =  array_merge($this->headers[$name], $value);
-        }else{
-            $this->headers[$name] = $value;
-        }
+        $this->storeHeader($name, $value, true);
         return $this;
     }
 
     public function withoutHeader($name)
     {
-        if(isset($this->headers[$name])){
-            unset($this->headers[$name]);
-            return $this;
-        }else{
-            return $this;
+        $lower = strtolower($name);
+        unset($this->headers[$this->headerNames[$lower] ?? $lower], $this->headerNames[$lower]);
+        return $this;
+    }
+
+    private function storeHeader(string $name, string|array $value, bool $append): void
+    {
+        $lower = strtolower($name);
+        $key = $this->headerNames[$lower] ?? $lower;
+
+        if (!isset($this->headers[$key])) {
+            $key = $name;
+            if ($name !== $lower) {
+                $this->headerNames[$lower] = $name;
+            }
+        } elseif ($append) {
+            foreach ((array) $value as $item) {
+                $this->headers[$key][] = $item;
+            }
+            return;
         }
+
+        $this->headers[$key] = is_array($value) ? array_values($value) : [$value];
     }
 
     public function getBody()
@@ -111,24 +97,19 @@ class Message implements MessageInterface
         return $this->body ??= $this->createBody();
     }
 
-    protected function createBody(): Stream
+    public function withBody(StreamInterface $body)
     {
-        return new Stream('');
+        $this->body = $body;
+        return $this;
+    }
+
+    protected function createBody(): StreamInterface
+    {
+        return new Stream();
     }
 
     protected function getInitializedBody(): ?StreamInterface
     {
         return $this->body;
-    }
-
-    protected function closeBody(): void
-    {
-        $this->body?->close();
-    }
-
-    public function withBody(StreamInterface $body)
-    {
-        $this->body = $body;
-        return $this;
     }
 }

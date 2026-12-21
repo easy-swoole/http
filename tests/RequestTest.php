@@ -23,15 +23,15 @@ class RequestTest extends TestCase
     public function testRawBodyFailureIsReportedOnAccess(): void
     {
         $source = new class extends FakeSwooleRequest {
-            public function rawContent(): string|false
+            public function getContent(): string|false
             {
                 return false;
             }
         };
         $source->fd = 1;
         $request = new Request($source);
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('Unable to read the Swoole request body');
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Unable to read request body');
         $request->getBody();
     }
 
@@ -59,13 +59,13 @@ class RequestTest extends TestCase
         $this->assertSame(0, $source->bodyReads);
     }
 
-    public function testHeadersFromSwooleRequestAreNormalizedToLowercase(): void
+    public function testNativeLowercaseHeadersArePreserved(): void
     {
         $swooleRequest = new FakeSwooleRequest();
         $swooleRequest->header = [
-            'Host' => 'example.com',
-            'X-Trace-ID' => 'trace-123',
-            'ACCEPT' => 'application/json',
+            'host' => 'example.com',
+            'x-trace-id' => 'trace-123',
+            'accept' => 'application/json',
         ];
 
         $request = new Request($swooleRequest);
@@ -98,27 +98,29 @@ class RequestTest extends TestCase
     {
         $source = new FakeSwooleRequest();
         foreach ([
-            ['[::1]:8080', '[::1]', '8080'],
+            ['[::1]:8080', '[::1]', 8080],
             ['[2001:db8::1]', '[2001:db8::1]', null],
-            ['Example.com:8080', 'example.com', '8080'],
+            ['Example.com:8080', 'example.com', 8080],
             ['example.com', 'example.com', null],
             ['example.com:', 'example.com', null],
-            ['example.com:65535', 'example.com', '65535'],
+            ['example.com:65535', 'example.com', 65535],
             ['example.com:65536', 'example.com', null],
             ['[::1]:abc', '[::1]', null],
             ['[::1]:', '[::1]', null],
             ['::1', '::1', null],
-            ['', '127.0.0.1', 80],
+            ['example.com:0', 'example.com', 0],
+            ['', '', null],
         ] as [$header, $host, $port]) {
-            $source->header = ['Host' => $header];
+            $source->header = ['host' => $header];
             $uri = (new Request($source))->getUri();
             $this->assertSame($host, $uri->getHost());
             $this->assertSame($port, $uri->getPort());
         }
         $source->header = [];
         $uri = (new Request($source))->getUri();
-        $this->assertSame('127.0.0.1', $uri->getHost());
-        $this->assertSame(80, $uri->getPort());
+        $this->assertSame('', $uri->getHost());
+        $this->assertSame('', $uri->getScheme());
+        $this->assertNull($uri->getPort());
     }
 
     public function testMissingSwooleHeadersProduceEmptyHeaderCollection(): void
@@ -133,22 +135,17 @@ class RequestTest extends TestCase
         $this->assertSame('', $request->getHeaderLine('missing'));
     }
 
-    public function testObjectParametersPreserveNullPrecedenceAndOriginalBody(): void
+    public function testObjectBodyIsKeptIntact(): void
     {
-        $body = (object) ['value' => 1, 'same' => null];
-        $request = new Request();
-        $request->withParsedBody($body)->withQueryParams(['same' => 2, 'q' => 3]);
-        $this->assertSame(['value' => 1, 'same' => null, 'q' => 3], $request->getRequestParam());
-        $this->assertSame(['same' => null, 'q' => 3], $request->getRequestParam('same', 'q'));
-        $this->assertSame(1, $request->getRequestParam('value'));
-        $this->assertSame($body, $request->getParsedBody());
+        $body = (object) ['value' => 1];
+        $this->assertSame($body, (new Request())->withParsedBody($body)->getParsedBody());
     }
 
     public function testUploadMetadataKeepsUnknownSizeDistinctFromZero(): void
     {
         $source = new FakeSwooleRequest();
         $file = $this->uploadFixture('data', 'example.txt', 'text/plain');
-        foreach ([[null, null], ['4', 4], [0, 0]] as [$input, $expected]) {
+        foreach ([[null, null], [4, 4], [0, 0]] as [$input, $expected]) {
             $file['size'] = $input;
             $source->files = ['file' => $file];
             $request = new Request($source);
@@ -230,6 +227,60 @@ class RequestTest extends TestCase
         $this->assertSame('second.json', $uploads[1]->getClientFilename());
     }
 
+    public function testNativeMultipartProducesTheSameUploadTreeInBothModes(): void
+    {
+        $fields = [
+            ['avatar', 'empty.txt', ''],
+            ['docs[]', '', ''],
+            ['docs[]', 'first.txt', 'a'],
+            ['docs[]', 'second.txt', 'b'],
+            ['orders[0][contract]', '', ''],
+            ['orders[1][contract]', 'contract.txt', 'signed'],
+            ['users[a][docs][2]', '', ''],
+            ['users[a][docs][4]', 'notes.txt', 'notes'],
+            ['x[name]', 'name.txt', 'n'],
+            ['x[type]', 'type.txt', 't'],
+            ['x[tmp_name]', 'temp.txt', 'p'],
+            ['x[error]', 'error.txt', 'e'],
+            ['x[size]', 'size.txt', 's'],
+        ];
+        $body = '';
+        foreach ($fields as [$field, $name, $data]) {
+            $body .= "--test\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$name\"\r\n"
+                . "Content-Type: text/plain\r\n\r\n$data\r\n";
+        }
+        $body .= "--test--\r\n";
+        $packet = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=test\r\n"
+            . "Content-Length: " . strlen($body) . "\r\n\r\n" . $body;
+
+        foreach ([false, true] as $parseFiles) {
+            $native = \Swoole\Http\Request::create(['parse_files' => $parseFiles]);
+            $native->parse($packet);
+            $original = $native->files;
+            $this->assertSame($parseFiles, isset($original['docs']['tmp_name']));
+            $request = new Request($native);
+            $files = $request->getUploadedFiles();
+            $this->assertSame($original, $native->files);
+            $this->assertSame(0, $files['avatar']->getSize());
+            $this->assertSame([1, 2], array_keys($files['docs']));
+            $this->assertSame('first.txt', $files['docs'][1]->getClientFilename());
+            $this->assertSame('second.txt', $files['docs'][2]->getClientFilename());
+            $this->assertSame([], $files['orders'][0]);
+            $this->assertSame('contract.txt', $files['orders'][1]['contract']->getClientFilename());
+            $this->assertSame([4], array_keys($files['users']['a']['docs']));
+            $this->assertSame(['name', 'type', 'tmp_name', 'error', 'size'], array_keys($files['x']));
+            $this->assertSame('temp.txt', $files['x']['tmp_name']->getClientFilename());
+            $upload = $request->getUploadedFile('users')['a']['docs'][4];
+            $this->assertSame(UPLOAD_ERR_OK, $upload->getError());
+            $this->assertSame('text/plain', $upload->getClientMediaType());
+            $this->assertSame('notes', (string) $upload->getStream());
+            $target = tempnam(sys_get_temp_dir(), 'request-copy-');
+            $this->temporaryFiles[] = $target;
+            $upload->moveTo($target);
+            $this->assertSame('notes', file_get_contents($target));
+        }
+    }
+
     public function testSeparateFileFieldsAreNormalizedIndependently(): void
     {
         $swooleRequest = new FakeSwooleRequest();
@@ -280,7 +331,7 @@ class RequestTest extends TestCase
 
         $this->assertNull($request->getUploadedFile('single'));
         $this->assertCount(1, $request->getUploadedFile('documents'));
-        $this->assertSame('valid.txt', $request->getUploadedFile('documents')[0]->getClientFilename());
+        $this->assertSame('valid.txt', $request->getUploadedFile('documents')[1]->getClientFilename());
     }
 
     public function testUploadErrorStatusIsPreservedWhenTemporaryFileExists(): void
@@ -304,6 +355,92 @@ class RequestTest extends TestCase
 
         $this->assertSame([], $request->getUploadedFiles());
         $this->assertNull($request->getUploadedFile('missing'));
+    }
+
+    public function testBodyIsBoundOnceAndFilesAreIndependentOfBody(): void
+    {
+        $source = new FakeSwooleRequest();
+        $request = new Request($source);
+        $source->files = ['photo' => ['error' => UPLOAD_ERR_PARTIAL, 'tmp_name' => '']];
+        $file = $request->getUploadedFile('photo');
+        $source->files = [];
+        $this->assertSame($file, $request->getUploadedFiles()['photo']);
+        $this->assertSame(UPLOAD_ERR_PARTIAL, $file->getError());
+        $this->assertSame(0, $source->bodyReads);
+
+        $body = new \EasySwoole\Http\Message\Stream('manual');
+        $this->assertSame($request, $request->withBody($body)->withBody($body));
+        $this->assertSame($body, $request->getBody());
+        $this->assertSame(0, $source->bodyReads);
+        $this->expectException(\LogicException::class);
+        $request->withBody(new \EasySwoole\Http\Message\Stream());
+    }
+
+    public function testExplicitEmptyTreeAndFailedBodyReadCanBeRetriedIndependently(): void
+    {
+        $source = new class extends FakeSwooleRequest {
+            public function getContent(): string|false
+            {
+                return ++$this->bodyReads === 1 ? false : '0';
+            }
+        };
+        $source->files = ['x' => ['error' => UPLOAD_ERR_PARTIAL]];
+        $request = new Request($source);
+        $request->withUploadedFiles([]);
+        $this->assertNull($request->getUploadedFile('x'));
+        try {
+            $request->getBody();
+            $this->fail('Expected a failed read');
+        } catch (\RuntimeException) {
+            $this->assertSame(1, $source->bodyReads);
+        }
+        $this->assertSame('0', (string) $request->getBody());
+        $this->assertFalse($request->getBody()->isWritable());
+        $this->assertSame(2, $source->bodyReads);
+    }
+
+    public function testNativeRequestLifetimeIsIndependentOfUploadMetadata(): void
+    {
+        $body = "--boundary\r\nContent-Disposition: form-data; name=\"a\"; filename=\"a.txt\"\r\n"
+            . "Content-Type: text/plain\r\n\r\nhello\r\n--boundary--\r\n";
+        $native = \Swoole\Http\Request::create();
+        $native->parse("POST /files HTTP/1.1\r\nHost: localhost\r\n"
+            . "Content-Type: multipart/form-data; boundary=boundary\r\n"
+            . 'Content-Length: ' . strlen($body) . "\r\n\r\n" . $body);
+        $request = new Request($native);
+        $upload = $request->getUploadedFile('a');
+        $source = $upload->getTempName();
+        $dest = tempnam(sys_get_temp_dir(), 'http-upload-');
+        $this->temporaryFiles[] = $dest;
+        $upload->moveTo($dest);
+        $this->assertFileExists($source);
+        unset($request, $native);
+        clearstatcache(true, $source);
+        $this->assertFileDoesNotExist($source);
+        $this->assertSame('hello', file_get_contents($dest));
+        $this->assertSame('a.txt', $upload->getClientFilename());
+    }
+
+    public function testNoArgumentRequestAndClosedBodyDoNotReinitialize(): void
+    {
+        $request = new Request();
+        $this->assertSame('GET', $request->getMethod());
+        $this->assertSame('', $request->getUri()->getPath());
+        $this->assertSame('/', $request->getRequestTarget());
+        $this->assertSame([], $request->getHeaders());
+        $this->assertSame([], $request->getRequestParam());
+        $this->assertSame([], $request->getUploadedFiles());
+        $this->assertSame(0, $request->getBody()->getSize());
+
+        $source = new FakeSwooleRequest();
+        $request = new Request($source);
+        $stream = $request->getBody();
+        $stream->close();
+        $this->assertSame($stream, $request->getBody());
+        $this->assertSame('', (string) $request->getBody());
+        $this->assertSame(1, $source->bodyReads);
+        $this->expectException(\LogicException::class);
+        $request->withBody(new \EasySwoole\Http\Message\Stream('new'));
     }
 
     private function uploadFixture(string $contents, string $name, string $type): array
@@ -337,7 +474,7 @@ class FakeSwooleRequest extends \Swoole\Http\Request
         ];
     }
 
-    public function rawContent(): string|false
+    public function getContent(): string|false
     {
         ++$this->bodyReads;
         return 'payload';

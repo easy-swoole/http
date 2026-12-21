@@ -2,141 +2,188 @@
 
 namespace EasySwoole\Http\Tests;
 
+use EasySwoole\Http\ActionCache;
 use EasySwoole\Http\Dispatcher;
-use EasySwoole\Http\Message\Uri;
+use EasySwoole\Http\DispatcherConfig;
+use EasySwoole\Http\Exception\RouterError;
+use EasySwoole\Http\ReflectionCache;
 use EasySwoole\Http\Request;
 use EasySwoole\Http\Response;
+use EasySwoole\Http\Tests\Fixtures\Dispatch\OrderReport;
+use EasySwoole\Http\Tests\Fixtures\Dispatch\Router;
 use PHPUnit\Framework\TestCase;
 
-class DispatcherTest extends TestCase
+final class DispatcherTest extends TestCase
 {
-    private const CONTROLLER_NAMESPACE = 'EasySwoole\\Http\\Tests\\Fixtures\\Dispatch';
+    private const PREFIX = __NAMESPACE__ . '\\Fixtures\\Dispatch';
 
-    public function testControllerActionCanBeDispatched(): void
+    private function runRequest(Dispatcher $dispatcher, string $path, string $method = 'GET'): Response
     {
-        $response = $this->dispatch('/index/hello');
-
-        $this->assertSame(200, $response->getStatusCode());
-        $this->assertSame('hello', (string) $response->getBody());
-    }
-
-    public function testCallableRouteCanStopControllerDispatch(): void
-    {
-        $response = $this->dispatch('/route');
-
-        $this->assertSame('route', (string) $response->getBody());
-    }
-
-    public function testStringRouteCanForwardToController(): void
-    {
-        $request = $this->request('/forward');
+        $request = (new Request())->withMethod($method);
+        $request->getUri()->withPath($path);
         $response = new Response();
-        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($request, $response);
-
-        $this->assertSame(0, $request->__getForwardCount());
-        $this->assertSame('hello', (string) $response->getBody());
-    }
-
-    public function testControllerCanForwardToAnotherAction(): void
-    {
-        $request = $this->request('/index/forward');
-        $response = new Response();
-        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($request, $response);
-
-        $this->assertSame(1, $request->__getForwardCount());
-        $this->assertSame('hello', (string) $response->getBody());
-    }
-
-    public function testNormalizedSelfForwardDoesNotRedispatch(): void
-    {
-        $request = $this->request('/index/forwardToSelf');
-        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($request, new Response());
-        $this->assertSame(0, $request->__getForwardCount());
-    }
-
-    public function testForwardLimitIsPerRequestAndCheckedBeforeChangingPath(): void
-    {
-        $errors = [];
-        $dispatcher = new Dispatcher(self::CONTROLLER_NAMESPACE);
-        $dispatcher->setHttpExceptionHandler(function (\Throwable $error) use (&$errors) {
-            $errors[] = $error->getMessage();
-        });
-        $request = $this->request('/index/loopA');
-        $dispatcher->dispatch($request, new Response());
-        $this->assertSame(['Maximum forward count exceeded (10)'], $errors);
-        $this->assertSame(10, $request->__getForwardCount());
-        $this->assertSame('/index/loopA', $request->getUri()->getPath());
-
-        $next = $this->request('/index/loopA');
-        $next->withQueryParams(['stop' => 10]);
-        $response = new Response();
-        $this->assertSame(0, $next->__getForwardCount());
-        $dispatcher->dispatch($next, $response);
-        $this->assertSame('done', (string) $response->getBody());
-        $this->assertSame(10, $next->__getForwardCount());
-        $this->assertCount(1, $errors);
-    }
-
-    public function testRethrownForwardLimitIsHandledOnlyOnce(): void
-    {
-        $dispatcher = new Dispatcher(self::CONTROLLER_NAMESPACE);
-        $calls = 0;
-        $dispatcher->setHttpExceptionHandler(function (\Throwable $error) use (&$calls) {
-            ++$calls;
-            throw $error;
-        });
-        try {
-            $dispatcher->dispatch($this->request('/index/loopA'), new Response());
-            $this->fail('Expected the forward limit exception');
-        } catch (\EasySwoole\Http\Exception\Exception $error) {
-            $this->assertSame('Maximum forward count exceeded (10)', $error->getMessage());
-            $this->assertSame(1, $calls);
-        }
-    }
-
-    public function testMissingActionReturnsNotFoundResponse(): void
-    {
-        $response = $this->dispatch('/index/missing');
-
-        $this->assertSame(404, $response->getStatusCode());
-        $this->assertStringContainsString('has not action for missing', (string) $response->getBody());
-    }
-
-    public function testExceptionCanBeHandledByDispatcher(): void
-    {
-        $dispatcher = new Dispatcher(self::CONTROLLER_NAMESPACE);
-        $dispatcher->setHttpExceptionHandler(
-            function (\Throwable $throwable, Request $request, Response $response): void {
-                $response->withStatus(500)->write($throwable->getMessage());
-            }
-        );
-        $response = new Response();
-
-        $dispatcher->dispatch($this->request('/index/exception'), $response);
-
-        $this->assertSame(500, $response->getStatusCode());
-        $this->assertSame('controller error', (string) $response->getBody());
-    }
-
-    public function testDefaultDispatcherDoesNotAccessUninitializedNamespace(): void
-    {
-        $response = new Response();
-        (new Dispatcher())->dispatch($this->request('/'), $response);
-
-        $this->assertSame(404, $response->getStatusCode());
-    }
-
-    private function dispatch(string $path): Response
-    {
-        $response = new Response();
-        (new Dispatcher(self::CONTROLLER_NAMESPACE))->dispatch($this->request($path), $response);
+        $dispatcher->dispatch($request, $response);
+        $this->assertSame($path, $request->getUri()->getPath());
+        $this->assertSame(Response::STATUS_NOT_END, $response->isEndResponse());
         return $response;
     }
 
-    private function request(string $path): Request
+    public function testRouteParametersArePerRequestAndCachesUseClassNames(): void
     {
-        $request = new Request();
-        $request->withMethod('GET')->withUri(new Uri($path));
-        return $request;
+        $dispatcher = new Dispatcher();
+        $dispatcher->getConfig()->setNamespacePrefix('\\' . self::PREFIX . '\\');
+        $initial = Router::$registrations;
+        $this->assertSame(self::PREFIX, $dispatcher->getConfig()->getNamespacePrefix());
+        $this->assertSame('hello', (string) $this->runRequest($dispatcher, '')->getBody());
+        $snapshot = static fn () => [
+            (new \ReflectionClass(ReflectionCache::class))->getStaticProperties()['classes'],
+            (new \ReflectionClass(ActionCache::class))->getStaticProperties()['cache'],
+        ];
+        foreach (['0', '1', '999999'] as $id) {
+            $request = (new Request())->withQueryParams(['id' => '9'])->withParsedBody(['id' => '200']);
+            $request->getUri()->withPath('/orders/' . $id);
+            $response = new Response();
+            $dispatcher->dispatch($request, $response);
+            $this->assertSame($id, (string) $response->getBody());
+            $this->assertSame(['id' => $id], $request->getRouteParams());
+            $this->assertSame($id, $request->getAttribute('seen'));
+            $this->assertNull($request->getAttribute('id'));
+            $this->assertSame('200', $request->getRequestParam('id'));
+            $this->assertSame('9', $request->getQueryParam('id'));
+            $this->assertSame('/orders/' . $id, $request->getUri()->getPath());
+            $warm ??= $snapshot();
+            $this->assertSame($warm, $snapshot());
+        }
+        $this->assertArrayHasKey(OrderReport::class, $warm[0]);
+        $this->assertSame(['detail' => true], $warm[1][OrderReport::class]);
+        $this->assertSame('default', (string) $this->runRequest($dispatcher, '/ORDERREPORT/detail')->getBody());
+        $this->assertSame(404, $this->runRequest($dispatcher, '/orderReport/notThere')->getStatusCode());
+        $this->assertSame(404, $this->runRequest($dispatcher, '/noClass/notThere')->getStatusCode());
+        $this->assertSame($warm, $snapshot());
+        $this->assertSame($initial + 1, Router::$registrations);
+    }
+
+    public function testPathModeControlsOnlyMatchingAndPreservesOriginalUri(): void
+    {
+        foreach ([true, false] as $mode) {
+            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode));
+            $expected = $mode ? 'report.v1' : 'report.v1.pdf';
+            $this->assertSame($expected, (string) $this->runRequest($dispatcher, '/download/report.v1.pdf')->getBody());
+            $this->assertSame($mode ? 'hello' : 'index', (string) $this->runRequest($dispatcher, '/download/index')->getBody());
+            $this->assertSame('hello', (string) $this->runRequest($dispatcher, '/alias')->getBody());
+            $this->assertSame('zero', (string) $this->runRequest($dispatcher, '/product/0')->getBody());
+            foreach (['html', 'php'] as $suffix) {
+                $this->assertSame('default', (string) $this->runRequest($dispatcher, "/orderReport/detail.$suffix")->getBody());
+            }
+            $this->assertSame('', (string) $this->runRequest($dispatcher, '/index/returnsPath')->getBody());
+        }
+    }
+
+    public function testMappingAndFallbackAreFormattedOnlyOnce(): void
+    {
+        foreach ([true, false] as $mode) {
+            $dispatcher = new class(new DispatcherConfig(self::PREFIX, pathInfoMode: $mode)) extends Dispatcher {
+                protected function controllerExecutor(Request $request, Response $response, string $path)
+                {
+                    $response->write($path);
+                }
+            };
+            foreach (['/a/b.v1.html' => '/a/b.v1', '/api/index/index' => '/api/index',
+                '/double' => '/a/b.v1', '/function' => '/time', '/zero' => '/0'] as $path => $result) {
+                $this->assertSame($result, (string) $this->runRequest($dispatcher, $path)->getBody());
+            }
+        }
+    }
+
+    public function testOnlyNonemptyStringCallbackSelectsController(): void
+    {
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX));
+        foreach ([false, true, '', null, 42, '/index/hello'] as $value) {
+            $request = (new Request())->withAttribute('return', $value);
+            $request->getUri()->withPath('/stop');
+            $response = new Response();
+            $dispatcher->dispatch($request, $response);
+            $this->assertSame($value === '/index/hello' ? 'stophello' : 'stop', (string) $response->getBody());
+        }
+    }
+
+    public function testMethodMismatchNeverFallsBackAndHeadUsesActualMethod(): void
+    {
+        foreach ([true, false] as $global) {
+            $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, globalMode: $global));
+            $response = $this->runRequest($dispatcher, '/index/hello');
+            $this->assertSame(405, $response->getStatusCode());
+            $this->assertSame('POST, PUT', $response->getHeaderLine('Allow'));
+            $this->assertSame($global ? 404 : 200, $this->runRequest($dispatcher, '/index/hello.html')->getStatusCode());
+            $this->assertSame('product', (string) $this->runRequest($dispatcher, '/resource')->getBody());
+            $this->assertSame(404, $this->runRequest($dispatcher, '/resource', 'HEAD')->getStatusCode());
+            $this->assertSame('HEAD', $this->runRequest($dispatcher, '/explicit', 'HEAD')->getHeaderLine('x-method'));
+            $this->assertSame(404, $this->runRequest($dispatcher, '*', 'OPTIONS')->getStatusCode());
+        }
+    }
+
+    public function testCallbacksKeepIdentityAndTakeOverDefaults(): void
+    {
+        $handler = new class {
+            public function deny(Request $request, Response $response, array $methods): void
+            {
+                $response->withStatus(403)->write(implode('|', $methods));
+            }
+        };
+        $missing = static fn () => 'index/hello';
+        $config = new DispatcherConfig(self::PREFIX, globalMode: true);
+        $config->setRouterNotFoundCallBack($missing)->setMethodNotAllowCallBack([$handler, 'deny']);
+        $this->assertSame([$handler, 'deny'], $config->getMethodNotAllowCallBack());
+        $this->assertSame($missing, $config->getRouterNotFoundCallBack());
+        $dispatcher = new Dispatcher($config);
+        $this->assertSame('hello', (string) $this->runRequest($dispatcher, '/unknown')->getBody());
+        $response = $this->runRequest($dispatcher, '/index/hello');
+        $this->assertSame(403, $response->getStatusCode());
+        $this->assertSame('POST|PUT', (string) $response->getBody());
+        $this->assertFalse($response->hasHeader('Allow'));
+    }
+
+    public function testDepthAndInvalidCandidates(): void
+    {
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, maxDepth: 0));
+        $this->assertSame('hello', (string) $this->runRequest($dispatcher, '/hello')->getBody());
+        $this->assertSame(404, $this->runRequest($dispatcher, '/orderReport/detail')->getStatusCode());
+        $this->assertSame(404, $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX)), '/router')->getStatusCode());
+        $this->expectException(\InvalidArgumentException::class);
+        new DispatcherConfig(maxDepth: -1);
+    }
+
+    public function testMissingRouterAndExceptionBoundaries(): void
+    {
+        $this->assertSame(404, $this->runRequest(new Dispatcher(), '*', 'OPTIONS')->getStatusCode());
+        $config = new DispatcherConfig(self::PREFIX);
+        $config->setHttpExceptionHandler(static function ($error, $request, $response) {
+            $response->withStatus(500)->write($error::class);
+            return '/index/hello';
+        });
+        $dispatcher = new Dispatcher($config);
+        $this->assertSame(RouterError::class, (string) $this->runRequest($dispatcher, '/blank')->getBody());
+        $this->assertSame(\RuntimeException::class, (string) $this->runRequest($dispatcher, '/index/exception')->getBody());
+        $this->expectExceptionMessage('controller error');
+        $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX)), '/index/exception');
+    }
+
+    public function testInitializationCanRetryAndAppliesConfigBeforeFirstMatch(): void
+    {
+        Fixtures\Init\Router::$attempts = 0;
+        $config = new DispatcherConfig(__NAMESPACE__ . '\\Fixtures\\Init');
+        $config->setHttpExceptionHandler(static fn () => self::fail('Initialization should escape'));
+        $config->setRouterNotFoundCallBack(static fn () => self::fail('Callback should be cleared'));
+        $dispatcher = new Dispatcher($config);
+        try {
+            $this->runRequest($dispatcher, '/ready.html');
+            $this->fail('Expected initialization failure');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('initialization', $e->getMessage());
+        }
+        $this->assertSame('ready', (string) $this->runRequest($dispatcher, '/ready.html')->getBody());
+        $this->assertSame(204, $this->runRequest($dispatcher, '*', 'OPTIONS')->getStatusCode());
+        $this->assertSame(404, $this->runRequest($dispatcher, '/missing')->getStatusCode());
+        $this->assertSame(2, Fixtures\Init\Router::$attempts);
     }
 }

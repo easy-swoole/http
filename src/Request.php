@@ -1,106 +1,94 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午3:40
- */
 
 namespace EasySwoole\Http;
 
-
-use EasySwoole\Http\Message\ServerRequest;
-use EasySwoole\Http\Message\Stream;
 use EasySwoole\Http\Message\UploadFile;
 use EasySwoole\Http\Message\Uri;
+use Psr\Http\Message\StreamInterface;
+use Swoole\Http\Request as SwooleRequest;
 
-class Request extends ServerRequest
+final class Request extends Message\ServerRequest
 {
-    private \Swoole\Http\Request|null $request = null;
-    private int $__forward_count = 0;
+    private array $routeParams = [];
 
-    function __construct(\Swoole\Http\Request|null $request = null)
+    public function __construct(private ?SwooleRequest $request = null)
     {
-        if($request){
-            $this->request = $request;
-            $this->initHeaders();
-            $protocol = str_replace('HTTP/', '', $request->server['server_protocol']) ;
-            $uri = $this->initUri();
-            $files = $this->initFiles();
-            $method = $request->server['request_method'];
-            parent::__construct($method, $uri, null, null, $protocol, $request->server);
-            $this->withCookieParams($this->initCookie())->withQueryParams($this->initGet())->withParsedBody($this->initPost())->withUploadedFiles($files);
+        if ($request === null) {
+            parent::__construct();
+            return;
         }
+
+        $server = $request->server;
+        $headers = $request->header ?? [];
+        parent::__construct(
+            $server['request_method'],
+            $this->createUri($server, $headers),
+            $headers,
+            null,
+            substr($server['server_protocol'], 5),
+            $server
+        );
+        $this->withCookieParams($request->cookie ?? []);
+        $this->withQueryParams($request->get ?? []);
+        $this->withParsedBody($request->post ?? []);
     }
 
-    protected function createBody(): Stream
-    {
-        $content = $this->request?->fd ? $this->request->rawContent() : '';
-        if ($content === false) {
-            throw new \InvalidArgumentException('Unable to read the Swoole request body');
-        }
-        return new Stream($content);
-    }
-
-    function getRequestParam(...$key)
-    {
-        $post = $this->getParsedBody() ?? [];
-        if (is_object($post)) {
-            $post = get_object_vars($post);
-        }
-        $get = $this->getQueryParams();
-        if (!$key) {
-            return $post + $get;
-        }
-
-        $single = count($key) === 1;
-        $result = [];
-        foreach ($key as $name) {
-            // POST 显式传 null 时仍然优先于同名的 GET 参数。
-            $value = array_key_exists($name, $post) ? $post[$name] : ($get[$name] ?? null);
-            if ($single) {
-                return $value;
-            }
-            $result[$name] = $value;
-        }
-        return $result;
-    }
-
-    function getSwooleRequest()
+    public function getSwooleRequest()
     {
         return $this->request;
     }
 
     /** @internal */
-    public function __getForwardCount(): int
+    public function setRouteParams(array $params): void
     {
-        return $this->__forward_count;
+        $this->routeParams = $params;
     }
 
-    /** @internal */
-    public function __forward(string $path): void
+    public function getRouteParams(): array
     {
-        $this->getUri()->withPath($path);
-        ++$this->__forward_count;
+        return $this->routeParams;
     }
 
-    private function initUri()
+    public function getRouteParam(string $name, mixed $default = null): mixed
+    {
+        return $this->routeParams[$name] ?? $default;
+    }
+
+    public function withBody(StreamInterface $body)
+    {
+        $current = $this->getInitializedBody();
+        if ($current !== null && $current !== $body) {
+            throw new \LogicException('Request body already bound');
+        }
+        return parent::withBody($body);
+    }
+
+    protected function createBody(): StreamInterface
+    {
+        $content = $this->request?->getContent() ?? '';
+        if ($content === false) {
+            throw new \RuntimeException('Unable to read request body');
+        }
+        return new Message\StringStream($content);
+    }
+
+    protected function createUploadedFiles(): array
+    {
+        return $this->normalizeFiles($this->request?->files ?? []);
+    }
+
+    private function createUri(array $server, array $headers): Uri
     {
         $uri = new Uri();
-        $uri->withScheme("http");
-        $uri->withPath($this->request->server['path_info']);
-        $query = $this->request->server['query_string'] ?? '';
-        $uri->withQuery($query);
-        //host与port以header为准，防止经过proxy
-        $host = $this->getHeader('host')[0] ?? null;
-        if ($host === null || $host === '') {
-            $realHost = '127.0.0.1';
-            $port = $this->request->server['server_port'] ?? null;
-        } else {
-            [$realHost, $port] = $this->parseHost($host);
+        $uri->withPath($server['path_info'] ?? '')->withQuery($server['query_string'] ?? '');
+        $host = $headers['host'] ?? '';
+        if (is_array($host)) {
+            $host = $host[array_key_first($host)] ?? '';
         }
-        $uri->withHost($realHost);
-        $uri->withPort($port);
+        if ($host !== '') {
+            [$host, $port] = $this->parseHost($host);
+            $uri->withScheme('http')->withHost($host)->withPort($port);
+        }
         return $uri;
     }
 
@@ -123,89 +111,65 @@ class Request extends ServerRequest
         if (!preg_match('/^[0-9]+$/D', $port) || (int) $port > 65535) {
             $port = null;
         }
-        return [substr($host, 0, $separator), $port];
+        return [substr($host, 0, $separator), $port === null ? null : (int) $port];
     }
 
-    private function initHeaders(): void
+    private function normalizeFiles(array $files): array
     {
-        $headers = $this->request->header ?? [];
-        foreach ($headers as $header => $val){
-            $this->withAddedHeader(strtolower($header),$val);
-        }
-    }
-
-    private function initFiles(): array
-    {
-        if(isset($this->request->files)){
-            $normalized = array();
-            foreach($this->request->files as $key => $value){
-                if(is_array($value) && array_key_exists('tmp_name', $value)){
-                    $file = $this->initFile($value);
-                    if($file){
-                        $normalized[$key] = $file;
-                    }
-                //如果是二维数组文件
-                }else if(is_array($value)){
-                    $normalized[$key] = [];
-                    foreach($value as $file){
-                        if (!is_array($file) || empty($file['tmp_name'])){
-                            continue;
-                        }
-                        $file = $this->initFile($file);
-                        if($file){
-                            $normalized[$key][] = $file;
-                        }
-                    }
-                }
+        $uploads = [];
+        foreach ($files as $name => $field) {
+            $upload = $this->normalizeUpload($field, $this->hasFileColumns($field));
+            if ($upload !== null) {
+                $uploads[$name] = $upload;
             }
-            return $normalized;
-        }else{
-            return [];
         }
+        return $uploads;
     }
 
-    private function initFile(array $file)
+    private function hasFileColumns(array $field): bool
     {
-        if(empty($file['tmp_name'])){
+        // 业务键也可能叫 tmp_name 和 error。沿相同的路径检查两列的叶子类型。
+        $paths = $field['tmp_name'] ?? null;
+        $errors = $field['error'] ?? null;
+        if (!is_array($paths) || !is_array($errors)) {
+            return false;
+        }
+        do {
+            $key = array_key_first($paths);
+            $paths = $paths[$key] ?? null;
+            $errors = $errors[$key] ?? null;
+        } while (is_array($paths) && is_array($errors));
+        return is_string($paths) && is_int($errors);
+    }
+
+    private function normalizeUpload(array $node, bool $columns): UploadFile|array|null
+    {
+        if (is_int($node['error'] ?? null)) {
+            return $this->createUploadFile($node);
+        }
+
+        $uploads = [];
+        $children = $columns ? $node['tmp_name'] : $node;
+        foreach ($children as $key => $child) {
+            if ($columns) {
+                // Transpose one branch at a time without copying the entire upload tree.
+                $child = array_map(static fn (array $column) => $column[$key], $node);
+            }
+            $upload = $this->normalizeUpload($child, $columns);
+            if ($upload !== null) {
+                $uploads[$key] = $upload;
+            }
+        }
+        return $uploads;
+    }
+
+    private function createUploadFile(array $file): ?UploadFile
+    {
+        $error = $file['error'];
+        $path = $file['tmp_name'] ?? '';
+        if ($error === UPLOAD_ERR_NO_FILE || ($error === UPLOAD_ERR_OK && $path === '')) {
             return null;
         }
-        $size = $file['size'] ?? null;
-        if (is_string($size) && (string) (int) $size === $size) {
-            $size = (int) $size;
-        }
-        return new UploadFile(
-            $file['tmp_name'],
-            $size,
-            (int) $file['error'],
-            $file['name'],
-            $file['type']
-        );
+        return new UploadFile($path, $file['size'] ?? null, $error, $file['name'] ?? null, $file['type'] ?? null);
     }
-
-    private function initCookie()
-    {
-        return $this->request->cookie ?? [];
-    }
-
-    private function initPost()
-    {
-        return $this->request->post ?? [];
-    }
-
-    private function initGet()
-    {
-        return $this->request->get ?? [];
-    }
-
-    final public function __toString():string
-    {
-        return Utility::toString($this);
-    }
-
-    public function __destruct()
-    {
-        $this->closeBody();
-        $this->request = null;
-    }
-
 }

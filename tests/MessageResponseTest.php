@@ -36,12 +36,11 @@ class MessageResponseTest extends TestCase
         $this->assertSame('Not Found', $response->getReasonPhrase());
     }
 
-    public function testCookiesCanBeCollected(): void
+    public function testExplicitZeroAndUnknownStatusPhrase(): void
     {
         $response = new Response();
-        $cookie = ['session', 'value', 0, '/'];
-
-        $this->assertSame($response, $response->withAddedCookie($cookie));
-        $this->assertSame([$cookie], $response->getCookies());
+        $this->assertSame('0', $response->withStatus(200, '0')->getReasonPhrase());
+        $this->assertSame('', $response->withStatus(599)->getReasonPhrase());
+        $this->assertFalse($response->hasHeader('Server'));
     }
 }

@@ -2,22 +2,40 @@
 
 namespace EasySwoole\Http\Tests\Fixtures\Dispatch;
 
-use EasySwoole\Http\AbstractInterface\AbstractRouter;
+use EasySwoole\Http\AbstractInterface\RouterInterface;
+use EasySwoole\Http\DispatcherConfig;
 use EasySwoole\Http\Request;
 use EasySwoole\Http\Response;
 use FastRoute\RouteCollector;
 
-class Router extends AbstractRouter
+final class Router implements RouterInterface
 {
-    public function initialize(RouteCollector $routeCollector): void
+    public static int $registrations = 0;
+
+    public static function initialize(RouteCollector $routes, DispatcherConfig $config): void
     {
-        $this->parseParams(self::PARSE_PARAMS_NONE);
-
-        $routeCollector->get('/route', function (Request $request, Response $response): bool {
-            $response->write('route');
-            return false;
+        self::$registrations++;
+        $routes->get('/', '/index/hello');
+        $routes->get('/orders/{id:\d+}', static function (Request $request): string {
+            $request->withAttribute('seen', $request->getRouteParam('id'));
+            return '/orderReport/detail';
         });
-
-        $routeCollector->get('/forward', '/index/hello');
+        $routes->get('/download/{name}', '/orderReport/detail');
+        $routes->get('/download', '/index/hello');
+        $routes->get('/stop', static function (Request $request, Response $response) {
+            $response->write('stop');
+            return $request->getAttribute('return');
+        });
+        $routes->get('/alias', 'index/hello.html');
+        $routes->get('/blank', '');
+        $routes->get('/zero', '0');
+        $routes->get('/function', 'time');
+        $routes->get('/double', '/a/b.v1.html');
+        $routes->addRoute(['POST', 'PUT'], '/index/hello', '/index/hello');
+        $routes->get('/resource', '/product/detail');
+        $routes->head('/explicit', static function (Request $request, Response $response): void {
+            $response->withHeader('X-Method', $request->getMethod());
+        });
+        $routes->get('/explicit', '/index/hello');
     }
 }

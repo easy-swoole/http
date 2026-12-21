@@ -41,9 +41,22 @@ class UriTest extends TestCase
     {
         $uri = new Uri('/path/to/resource?enabled=1');
 
-        $this->assertSame('http', $uri->getScheme());
-        $this->assertSame('127.0.0.1', $uri->getHost());
+        $this->assertSame('', $uri->getScheme());
+        $this->assertSame('', $uri->getHost());
         $this->assertSame('/path/to/resource', $uri->getPath());
-        $this->assertSame('http://127.0.0.1/path/to/resource?enabled=1', (string) $uri);
+        $this->assertSame('/path/to/resource?enabled=1', (string) $uri);
+    }
+
+    public function testUriSerializationOnlyNormalizesLocalPath(): void
+    {
+        foreach (['', '?page=2', '#tab', '//cdn.example/a', 'http://0@example.com:0'] as $url) {
+            $this->assertSame($url, (string) new Uri($url));
+        }
+        $uri = (new Uri())->withPath('//name');
+        $this->assertSame('/name', (string) $uri);
+        $this->assertSame('//name', $uri->getPath());
+        $uri->withPath('reports/p1')->withHost('example.com')->withScheme('https');
+        $this->assertSame('https://example.com/reports/p1', (string) $uri);
+        $this->assertSame('reports/p1', $uri->getPath());
     }
 }

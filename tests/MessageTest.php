@@ -28,7 +28,7 @@ class MessageTest extends TestCase
             ['text/plain', 'application/json', 'text/html'],
             $message->getHeader('Accept')
         );
-        $this->assertSame('text/plain; application/json; text/html', $message->getHeaderLine('Accept'));
+        $this->assertSame('text/plain, application/json, text/html', $message->getHeaderLine('Accept'));
 
         $message->withHeader('Accept', 'application/xml');
         $this->assertSame(['application/xml'], $message->getHeader('Accept'));
@@ -50,5 +50,16 @@ class MessageTest extends TestCase
         $replacement = new Stream('payload');
         $this->assertSame($message, $message->withBody($replacement));
         $this->assertSame($replacement, $message->getBody());
+    }
+
+    public function testCaseInsensitiveHeadersPreserveFirstSpellingUntilRemoved(): void
+    {
+        $m = new Message(['X-Test' => [4 => 'first'], 'x-test' => ['first'], '123' => '0']);
+        $this->assertSame(['first', 'first'], $m->getHeader('X-TEST'));
+        $m->withHeader('x-Test', ['k' => 'a'])->withAddedHeader('x-test', ['k' => 'b', 5 => '0', 9 => '']);
+        $this->assertSame(['X-Test' => ['a', 'b', '0', ''], 123 => ['0']], $m->getHeaders());
+        $this->assertTrue($m->hasHeader('x-test'));
+        $m->withoutHeader('X-TEST')->withHeader('x-test', 'new');
+        $this->assertSame([123 => ['0'], 'x-test' => ['new']], $m->getHeaders());
     }
 }

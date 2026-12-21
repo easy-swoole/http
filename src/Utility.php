@@ -1,42 +1,37 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午3:40
- */
 
 namespace EasySwoole\Http;
 
-
-use EasySwoole\Http\Message\Message;
+use Psr\Http\Message\MessageInterface;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 
 class Utility
 {
-    static function toString(Message $message){
-        if ($message instanceof Request) {
-            $msg = trim($message->getMethod() . ' '
-                    . $message->getRequestTarget())
-                . ' HTTP/' . $message->getProtocolVersion();
-            if (!$message->hasHeader('host')) {
-                $msg .= "\r\nHost: " . $message->getUri()->getHost();
-            }
-        } elseif ($message instanceof Response) {
-            $msg = 'HTTP/' . $message->getProtocolVersion() . ' '
-                . $message->getStatusCode() . ' '
-                . $message->getReasonPhrase();
+    public static function toString(MessageInterface $message, bool $withBody = true): string
+    {
+        $version = $message->getProtocolVersion();
+        if ($message instanceof RequestInterface) {
+            $text = sprintf("%s %s HTTP/%s\r\n", $message->getMethod(), $message->getRequestTarget(), $version);
+        } elseif ($message instanceof ResponseInterface) {
+            $text = sprintf("HTTP/%s %d %s\r\n", $version, $message->getStatusCode(), $message->getReasonPhrase());
         } else {
-            throw new \InvalidArgumentException('Unknown message type');
+            throw new \InvalidArgumentException('Unsupported HTTP message');
         }
 
         foreach ($message->getHeaders() as $name => $values) {
-            $msg .= "\r\n{$name}: " . implode(', ', $values);
+            foreach ($values as $value) {
+                $text .= "{$name}: {$value}\r\n";
+            }
         }
-
-        return "{$msg}\r\n\r\n" . $message->getBody();
+        $text .= "\r\n";
+        if ($withBody) {
+            $text .= (string) $message->getBody();
+        }
+        return $text;
     }
 
-    static function headerItemToArray(string $header):array
+    public static function headerItemToArray(string $header): array
     {
         return array_map('trim', explode(',', $header));
     }

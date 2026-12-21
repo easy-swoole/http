@@ -1,56 +1,48 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午3:19
- */
 
 namespace EasySwoole\Http\Message;
 
-
+use EasySwoole\Http\UrlParser;
 use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\StreamInterface;
 use Psr\Http\Message\UriInterface;
 
 class Request extends Message implements RequestInterface
 {
-    private $uri;
-    private $method;
-    private $target;
+    private UriInterface $uri;
+    private $requestTarget = null;
 
-    function __construct($method = 'GET', Uri|null $uri = null, array|null $headers = null, Stream|null $body = null, $protocolVersion = '1.1')
-    {
-        $this->method = $method;
-        if ($uri != null) {
-            $this->uri = $uri;
-        }else{
-            $this->uri = new Uri();
-        }
+    public function __construct(
+        private $method = 'GET',
+        ?UriInterface $uri = null,
+        ?array $headers = null,
+        ?StreamInterface $body = null,
+        $protocolVersion = '1.1'
+    ) {
         parent::__construct($headers, $body, $protocolVersion);
+        $this->uri = $uri ?? new Uri();
+        if (!$this->hasHeader('Host')) {
+            $this->syncHost($this->uri);
+        }
     }
 
     public function getRequestTarget()
     {
-        if (!empty($this->target)) {
-            return $this->target;
+        if ($this->requestTarget !== null && $this->requestTarget !== '') {
+            return $this->requestTarget;
         }
-        if ($this->uri instanceof Uri) {
-            $target = $this->uri->getPath();
-            if ($target == '') {
-                $target = '/';
-            }
-            if ($this->uri->getQuery() != '') {
-                $target .= '?' . $this->uri->getQuery();
-            }
-        } else {
-            $target = "/";
+        $path = $this->uri->getPath();
+        if ($path === '*') {
+            return '*';
         }
-        return $target;
+        $target = UrlParser::requestPath($path);
+        $query = $this->uri->getQuery();
+        return $query === null || $query === '' ? $target : $target . '?' . $query;
     }
 
     public function withRequestTarget($requestTarget)
     {
-        $this->target = $requestTarget;
+        $this->requestTarget = $requestTarget;
         return $this;
     }
 
@@ -67,35 +59,25 @@ class Request extends Message implements RequestInterface
 
     public function getUri()
     {
-        if($this->uri == null){
-            $this->uri = new Uri();
-        }
         return $this->uri;
     }
 
     public function withUri(UriInterface $uri, $preserveHost = false)
     {
         $this->uri = $uri;
-        $host = $uri->getHost();
-        if ($host === null || $host === '') {
-            return $this;
+        if (!$preserveHost || ($this->getHeader('Host')[0] ?? '') === '') {
+            $this->syncHost($uri);
         }
+        return $this;
+    }
 
-        $header = 'Host';
-        foreach ($this->getHeaders() as $name => $values) {
-            if (strcasecmp($name, 'Host') === 0) {
-                if ($preserveHost && ($values[0] ?? '') !== '') {
-                    return $this;
-                }
-                $header = $name;
-                break;
-            }
+    private function syncHost(UriInterface $uri): void
+    {
+        $host = $uri->getHost();
+        if ($host === '') {
+            return;
         }
         $port = $uri->getPort();
-        if ($port !== null) {
-            $host .= ':' . $port;
-        }
-        $this->withHeader($header, $host);
-        return $this;
+        $this->withHeader('Host', $port === null ? $host : $host . ':' . $port);
     }
 }

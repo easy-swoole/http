@@ -1,40 +1,41 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午3:20
- */
 
 namespace EasySwoole\Http\Message;
-
 
 use Psr\Http\Message\UriInterface;
 
 class Uri implements UriInterface
 {
-    private $host;
-    private $userInfo;
-    private $port;
-    private $path;
-    private $query;
-    private $fragment;
-    private $scheme;
-    function __construct($url = '')
+    private string $scheme = '';
+    private string $userInfo = '';
+    private string $host = '';
+    private ?int $port = null;
+    private string $path = '';
+    private string $query = '';
+    private string $fragment = '';
+
+    public function __construct($url = '')
     {
-        if($url !== ''){
-            $parts = parse_url($url);
-            $this->scheme = isset($parts['scheme']) ? $parts['scheme'] : 'http';
-            $this->userInfo = isset($parts['user']) ? $parts['user'] : '';
-            $this->host = isset($parts['host']) ? $parts['host'] : '127.0.0.1';
-            $this->port = isset($parts['port']) ? $parts['port'] : null;
-            $this->path = isset($parts['path']) ? $parts['path'] : '/';
-            $this->query = isset($parts['query']) ? $parts['query'] : '';
-            $this->fragment = isset($parts['fragment']) ? $parts['fragment'] : '';
-            if (isset($parts['pass'])) {
-                $this->userInfo .= ':' . $parts['pass'];
-            }
+        if ($url === '') {
+            return;
         }
+        $parts = parse_url($url);
+        if ($parts === false) {
+            throw new \InvalidArgumentException('Invalid URI');
+        }
+        $this->scheme = strtolower($parts['scheme'] ?? '');
+        $this->host = strtolower($parts['host'] ?? '');
+        $this->userInfo = ($parts['user'] ?? '') . (isset($parts['pass']) ? ':' . $parts['pass'] : '');
+        $this->port = $parts['port'] ?? null;
+        $this->path = $parts['path'] ?? '';
+        $this->query = $parts['query'] ?? '';
+        $this->fragment = $parts['fragment'] ?? '';
+    }
+
+    public function getAuthority()
+    {
+        $prefix = $this->userInfo === '' ? '' : $this->userInfo . '@';
+        return $prefix . $this->host . ($this->port === null ? '' : ':' . $this->port);
     }
 
     public function getScheme()
@@ -42,16 +43,10 @@ class Uri implements UriInterface
         return $this->scheme;
     }
 
-    public function getAuthority()
+    public function withScheme($scheme)
     {
-        $authority = $this->host;
-        if (!empty($this->userInfo)) {
-            $authority = $this->userInfo . '@' . $authority;
-        }
-        if ($this->port !== null) {
-            $authority .= ':' . $this->port;
-        }
-        return $authority;
+        $this->scheme = $scheme;
+        return $this;
     }
 
     public function getUserInfo()
@@ -59,9 +54,21 @@ class Uri implements UriInterface
         return $this->userInfo;
     }
 
+    public function withUserInfo($user, $password = null)
+    {
+        $this->userInfo = $user . ($password === null ? '' : ':' . $password);
+        return $this;
+    }
+
     public function getHost()
     {
         return $this->host;
+    }
+
+    public function withHost($host)
+    {
+        $this->host = strtolower($host);
+        return $this;
     }
 
     public function getPort()
@@ -69,9 +76,21 @@ class Uri implements UriInterface
         return $this->port;
     }
 
+    public function withPort($port)
+    {
+        $this->port = $port;
+        return $this;
+    }
+
     public function getPath()
     {
         return $this->path;
+    }
+
+    public function withPath($path)
+    {
+        $this->path = $path;
+        return $this;
     }
 
     public function getQuery()
@@ -79,95 +98,38 @@ class Uri implements UriInterface
         return $this->query;
     }
 
+    public function withQuery($query)
+    {
+        $this->query = $query;
+        return $this;
+    }
+
     public function getFragment()
     {
         return $this->fragment;
     }
 
-    public function withScheme($scheme)
-    {
-        if ($this->scheme === $scheme) {
-            return $this;
-        }
-        $this->scheme = $scheme;
-        return $this;
-    }
-
-    public function withUserInfo($user, $password = null)
-    {
-        $info = $user;
-        if ($password != '') {
-            $info .= ':' . $password;
-        }
-        if ($this->userInfo === $info) {
-            return $this;
-        }
-        $this->userInfo = $info;
-        return $this;
-    }
-
-    public function withHost($host)
-    {
-        $host = strtolower($host);
-        if ($this->host === $host) {
-            return $this;
-        }
-        $this->host = $host;
-        return $this;
-    }
-
-    public function withPort($port)
-    {
-        if ($this->port === $port) {
-            return $this;
-        }
-        $this->port = $port;
-        return $this;
-    }
-
-    public function withPath($path)
-    {
-        if ($this->path === $path) {
-            return $this;
-        }
-        $this->path = $path;
-        return $this;
-    }
-
-    public function withQuery($query)
-    {
-        if ($this->query === $query) {
-            return $this;
-        }
-        $this->query = $query;
-        return $this;
-    }
-
     public function withFragment($fragment)
     {
-        if ($this->fragment === $fragment) {
-            return $this;
-        }
         $this->fragment = $fragment;
         return $this;
     }
 
     public function __toString()
     {
-        $uri = '';
-        if ($this->scheme != '') {
-            $uri .= $this->scheme . ':';
+        $uri = $this->scheme === '' ? '' : $this->scheme . ':';
+        $authority = $this->getAuthority();
+        $path = $this->path;
+        if ($authority !== '' || $this->scheme === 'file') {
+            $uri .= '//' . $authority;
         }
-        if ($this->getAuthority() != ''|| $this->scheme === 'file') {
-            $uri .= '//' . $this->getAuthority();
+        if ($authority !== '' && $path !== '' && $path[0] !== '/') {
+            $path = '/' . $path;
+        } elseif ($authority === '' && str_starts_with($path, '//')) {
+            $path = '/' . ltrim($path, '/');
         }
-        $uri .= $this->path;
-        if ($this->query != '') {
-            $uri .= '?' . $this->query;
-        }
-        if ($this->fragment != '') {
-            $uri .= '#' . $this->fragment;
-        }
-        return $uri;
+        return $uri . $path
+            . ($this->query === '' ? '' : '?' . $this->query)
+            . ($this->fragment === '' ? '' : '#' . $this->fragment);
     }
 }
