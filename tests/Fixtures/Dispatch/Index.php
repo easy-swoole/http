@@ -16,6 +16,21 @@ class Index extends Controller
         $this->response()->write('hello');
     }
 
+    public function router(): void
+    {
+        $this->response()->write('router-action');
+    }
+
+    public function hidden(): void
+    {
+        $this->response()->write('hidden-action');
+    }
+
+    public function orderReport(): void
+    {
+        $this->response()->write('unexpected fallback');
+    }
+
     public function returnsPath(): string
     {
         return '/index/hello';

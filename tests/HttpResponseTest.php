@@ -370,6 +370,18 @@ class HttpResponseTest extends TestCase
         $this->assertSame(['status', 'header', 'write', 'write', 'end'], $native->calls);
     }
 
+    public function testNumericStatusUsesOneIntegerForPhraseAndSubmission(): void
+    {
+        $response = new Response($native = new FakeSwooleResponse());
+        $response->withStatus('0204')->write('ignored');
+        $this->assertSame(204, $response->getStatusCode());
+        $this->assertSame('No Content', $response->getReasonPhrase());
+        $this->assertTrue($response->__response());
+        $this->assertSame(204, $native->statusCode);
+        $this->assertSame('No Content', $native->reason);
+        $this->assertSame([null], $native->endedContents);
+    }
+
     public function testNoBodyStatusesSkipReadAndSendFileAndRejectFirstChunk(): void
     {
         foreach ([204, 205, 304] as $status) {

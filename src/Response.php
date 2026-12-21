@@ -236,7 +236,7 @@ final class Response extends Message\Response
 
     private function statusAllowsBody(): bool
     {
-        return !in_array((int) $this->getStatusCode(), [204, 205, 304], true);
+        return !in_array($this->getStatusCode(), [204, 205, 304], true);
     }
 
     private function applyHeaders(SwooleResponse $native): bool

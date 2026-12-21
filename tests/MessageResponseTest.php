@@ -43,4 +43,16 @@ class MessageResponseTest extends TestCase
         $this->assertSame('', $response->withStatus(599)->getReasonPhrase());
         $this->assertFalse($response->hasHeader('Server'));
     }
+
+    public function testNonNumericStatusCannotReplaceTheCurrentStatus(): void
+    {
+        $response = (new Response())->withStatus(202, 'Queued');
+        try {
+            $response->withStatus('wrong');
+            $this->fail('Expected a type error');
+        } catch (\TypeError) {
+            $this->assertSame(202, $response->getStatusCode());
+            $this->assertSame('Queued', $response->getReasonPhrase());
+        }
+    }
 }

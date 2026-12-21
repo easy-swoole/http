@@ -51,9 +51,17 @@ $server->on('request', static function ($incoming, $outgoing) use ($dispatcher):
 });
 ```
 
-- 使用控制器时，将 `controllerDir` 设为与命名空间对应的 PSR-4 根目录。留空时仍可注册回调路由，控制器路径返回 404。控制器类名忽略 ASCII 大小写，Action 和 FastRoute 路径的大小写规则不变。
+省略 `controllerDir` 或传入空字符串时，Dispatcher 跳过扫描，按命名空间和路径拼出候选类名，交给 Composer 自动加载。例如 `/admin/userProfile/detail` 可定位到 `App\HttpController\Admin\UserProfile::detail()`。类名各段只转换首字母，请保留 `UserProfile` 中的 `P`。
+
+```php
+$dispatcher = new Dispatcher(new DispatcherConfig(namespacePrefix: 'App\\HttpController'));
+```
+
+- 设置 `controllerDir` 时只查该目录的文件索引，控制器类名忽略 ASCII 大小写。空目录或索引未命中时不会转为直接自动加载。两种模式都保留 Action 和 FastRoute 路径的原始大小写。
+- 分发器跳过普通类、抽象类和不可实例化的类，选定第一个可实例化的 `Controller` 子类。例如 `Base` 是抽象类时，`/base` 可以命中 `Base\Index::index()`。选定后，缺失 Action 或构造失败都不会改找其他控制器。
+- 允许任意路径回退到控制器时，Composer 可能在 Worker 内积累未命中的类名。配置目录可以将自动加载限制在索引中的候选类内。
 - 目录内的 PHP 文件应按 PSR-4 声明对应的类、接口、Trait 或枚举。配置文件、独立脚本和加载时会执行业务操作的文件应放在目录外，避免查找控制器时触发执行。
-- 可以省略上面的 `workerStart` 回调，首次分发会自动建立文件索引并编译 Router。初始化期间允许协程切换，并发请求等待同一轮完成。禁止重入同一 Dispatcher。失败后下一次独立调用可重试。
+- 可以省略上面的 `workerStart` 回调，首次分发会按配置构建索引并编译 Router。初始化期间允许协程切换，并发请求等待同一轮完成。禁止重入同一 Dispatcher。失败后下一次独立调用可重试。
 - 初始化成功后索引和配置只读。新增控制器或调整路由后 reload。父进程不应提前初始化或加载需要更新的业务类。
 - `globalMode` 默认关闭，未命中时会尝试默认控制器。示例开启后只允许已注册的路由。方法不匹配默认返回 405 和 Allow。
 - `pathInfoMode` 默认关闭。开启后路由匹配与控制器定位共用路径规则，关闭时只有控制器定位执行格式化。末段以点开头时保留完整路径，例如 `/download/.env.local`。其他末段去掉最后一个扩展名，文件名为 `index` 时取上级路径。原始 URI 保持不变，路径参数通过 `$this->request()->getRouteParam('id')` 读取。
@@ -79,6 +87,8 @@ if ($avatar instanceof \EasySwoole\Http\Message\UploadFile && $avatar->getError(
 `getUploadedFiles()` 只转换元数据。首次调用 `getStream()` 或保存时才打开源文件。保存前可读取文件头，请保持流有效。目标须位于已创建的本地目录，业务负责同名覆盖和并发协调。组件分块复制到同目录中间文件，关闭后原子替换目标。需要指定权限时，在保存成功后自行设置并检查结果。
 
 成功后同一对象不能再次移动或取流，先前取得的读取流也会关闭。原生临时文件由 Swoole 在释放原生请求时清理。手动构造的源文件由调用方清理。异步任务应使用持久化路径。
+
+组件检测到的文件操作失败抛出 `FileException`。组件不抑制 PHP Warning。若业务错误处理器将 Warning 转为异常，组件清理本次已创建的中间文件后原样抛出该异常。
 
 ## 正文与响应
 

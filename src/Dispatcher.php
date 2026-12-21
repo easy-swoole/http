@@ -16,8 +16,8 @@ class Dispatcher
     private Matcher|false|null $matcher = null;
     private ?Channel $waitInit = null;
 
-    /** @var array<string, string> Lowercase relative class name => fully qualified class name. */
-    private array $controllerMap = [];
+    /** @var array<string, string>|null Null uses autoload directly. An empty map allows no controllers. */
+    private ?array $controllerMap = null;
 
     public function __construct(private readonly DispatcherConfig $config = new DispatcherConfig())
     {
@@ -58,12 +58,12 @@ class Dispatcher
         }
     }
 
-    /** @return array<string, string> */
-    private function buildControllerMap(): array
+    /** @return array<string, string>|null */
+    private function buildControllerMap(): ?array
     {
         $dir = $this->config->getControllerDir();
         if ($dir === '') {
-            return [];
+            return null;
         }
 
         $prefix = $this->config->getNamespacePrefix();
@@ -225,23 +225,32 @@ class Dispatcher
             $action = $last ?? 'index';
         }
 
+        return $class === null ? null : [$class, $action];
+    }
+
+    /** @return class-string<Controller>|null */
+    private function findControllerClass(string $relative): ?string
+    {
+        if ($relative === '') {
+            return $this->loadControllerClass('Index');
+        }
+        return $this->loadControllerClass($relative) ?? $this->loadControllerClass($relative . '\\Index');
+    }
+
+    /** @return class-string<Controller>|null */
+    private function loadControllerClass(string $relative): ?string
+    {
+        if ($this->controllerMap === null) {
+            $prefix = $this->config->getNamespacePrefix();
+            $class = ($prefix === '' ? '' : $prefix . '\\') . ucwords($relative, '\\');
+        } else {
+            $class = $this->controllerMap[strtolower($relative)] ?? null;
+        }
+
         if ($class === null || !is_subclass_of($class, Controller::class)) {
             return null;
         }
-        if (!(new \ReflectionClass($class))->isInstantiable()) {
-            return null;
-        }
-        return [$class, $action];
-    }
-
-    private function findControllerClass(string $relative): ?string
-    {
-        $key = strtolower($relative);
-        $candidate = $key === '' ? null : ($this->controllerMap[$key] ?? null);
-        if ($candidate !== null && class_exists($candidate)) {
-            return $candidate;
-        }
-        $index = $this->controllerMap[$key === '' ? 'index' : $key . '\\index'] ?? null;
-        return $index !== null && class_exists($index) ? $index : null;
+        $reflection = new \ReflectionClass($class);
+        return $reflection->isInstantiable() ? $reflection->getName() : null;
     }
 }

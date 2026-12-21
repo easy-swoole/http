@@ -75,10 +75,11 @@ class ServerRequest extends Request implements ServerRequestInterface
         if (!$key) {
             return $post + $this->query;
         }
+        $single = count($key) === 1;
         $result = [];
         foreach ($key as $name) {
             $value = array_key_exists($name, $post) ? $post[$name] : ($this->query[$name] ?? null);
-            if (count($key) === 1) {
+            if ($single) {
                 return $value;
             }
             $result[$name] = $value;

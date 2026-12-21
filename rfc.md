@@ -6,7 +6,7 @@
 
 - [composer.json](composer.json) 要求 PHP `>=8.2`、Swoole `>=6.2.0`，`psr/http-message` `^1.1`、`easyswoole/spl` `^2.2.1`、FastRoute `^1.3`。HTTP/1.1 做真实报文验收，HTTP/2 沿用扩展能力，不主动禁用、降级或修补原生差异。
 - 每个 Worker 复用 Dispatcher，每个请求独立创建 [Request](src/Request.php) 和 [Response](src/Response.php)。两者均为 `final`，消息对象可变。Controller、REST 和 Dispatcher 支持继承。
-- 使用控制器时，`DispatcherConfig` 的 `namespacePrefix` 和 `controllerDir` 分别指定业务命名空间与对应的 PSR-4 目录。纯回调路由可省略目录。第 5.2 节定义文件索引和路由的统一初始化流程。
+- `DispatcherConfig` 的 `namespacePrefix` 指定业务命名空间。可选的 `controllerDir` 指定对应的 PSR-4 目录，配置后使用 FileMap，省略时直接走 Composer 自动加载。见第 5.2 节。
 - 在 Worker 启动时调用 `$dispatcher->initialize()` 可提前完成扫描和注册。省略时由首次 `dispatch()` 触发。服务入口及完整业务示例见第 9.8 节，快速使用说明见 [README](README.md)。
 
 ## 2. 责任边界
@@ -17,10 +17,10 @@
 | Request | 包装已解析数据，独立持有路由参数，按需创建只读正文流和上传集合，检查一次性绑定 | 负责显式绑定流的可变性、资源管理和内容一致性，以及手动修改原生字段或 URI 的影响 |
 | UploadFile | 按需打开读取流，完整保存一次并在成功后关闭流，清理自行创建的中间文件 | 在请求有效期内保存，预建目录、选择独立目标、协调并发、按需设置文件权限，管理手动提供的源文件 |
 | Response | 约束输出模式，保证元数据先于正文，报告缓冲写入失败，最终提交至多一次 | 负责正文编码、状态码和媒体类型，先完成普通业务再提交响应，决定写入失败后如何修复正文或停止提交，处理业务异常与流式输出中断，协调手动输出和分离后的接管 |
-| Dispatcher | 统一初始化 FileMap 和 Router、匹配请求、传递路由参数、创建控制器 | 初始化前确定命名空间和目录，注册返回前完成配置，避免重入，运行期不修改共享配置 |
+| Dispatcher | 按配置初始化 FileMap 和 Router、匹配请求、传递路由参数、创建控制器 | 初始化前确定命名空间和是否配置目录，注册返回前完成配置，避免重入，运行期不修改共享配置 |
 | HEAD | 保留真实请求方法，沿用 FastRoute 匹配与普通响应提交 | 按资源决定处理策略，见第 5.5 节 |
 
-**常驻缓存边界。** FileMap 只记录指定目录内 PHP 文件对应的候选类名。FastRoute 按注册规则编译，反射和 Action 元数据按已加载类的声明名缓存。三者的规模由项目文件、注册规则和实际使用的类决定。请求路径、参数、匹配结果和查找失败记录均不写入这些缓存。FileMap 未命中时不把请求拼成的候选类名交给自动加载器。
+**常驻缓存边界。** FileMap 只记录指定目录内 PHP 文件对应的候选类名。FastRoute 按注册规则编译，反射和 Action 元数据按已加载类的声明名缓存。三者的规模由项目文件、注册规则和实际使用的类决定。请求路径、参数、匹配结果和查找失败记录均不写入这些缓存。FileMap 未命中时不把请求拼成的候选类名交给自动加载器。未配置目录时跳过 FileMap，自动加载器可能自行缓存未命中的类名，见第 8 节。
 
 **流的生命周期。** Message 持有已绑定的 Body 引用。替换或释放消息时不主动关闭流，也不在析构期间调用 `getBody()`。`Message\Stream` 的底层资源由 SplStream 在自身析构时关闭。`Message\StringStream` 只持有字符串和字节偏移量，无需析构清理。若 `$body = $request->getBody()` 后释放 Request，外部引用仍可使该流保持存活。自定义流的清理由其实现和调用方约定。UploadFile 的一次性保存规则见第 3.5 节。不支持 `$response->withBody($request->getBody())`、把上传流交给 Response 或多个对象共享底层资源。读写和字符串转换遵循流本身的游标语义。组件不跟踪共享关系或外部关闭，不恢复游标，也不强制追加。
 
@@ -214,7 +214,7 @@ public function getUploadedFile($name)
 
 1. `assertAvailable()` 检查已移动状态和上传错误。
 2. `validateTarget()` 检查目标路径参数和文件类型。非字符串或空串抛 `InvalidArgumentException`，允许文件名 `'0'`。目标只能是不存在的路径或普通文件。目录、符号链接（含悬空链接）和其他特殊文件抛 `FileException`。前两步失败不触碰源流或中间文件。
-3. 在目标目录用 `fopen($temporary, 'xb')` 独占创建中间文件，不单独检查父目录是否存在或可写。创建失败抛 `FileException`，不打开或重新定位源流，也不删除创建失败的路径。创建成功后立即进入异常清理范围。
+3. 在目标目录用 `fopen($temporary, 'xb')` 独占创建中间文件，不单独检查父目录是否存在或可写。创建操作返回 `false` 时抛 `FileException`，不打开或重新定位源流，也不删除创建失败的路径。创建成功后立即进入异常清理范围。
 4. 取得或复用读取流，按 `$expected = $this->size ?? $stream->getSize()` 取得预期长度。有声明值时不再查询流大小。执行 `rewind()`，让部分读取过的文件也从头复制。不重开失效资源。`copyStream()` 对同一读取流的底层资源和中间文件资源分块复制，算法见第 9.3 节。
 5. 成功关闭中间文件后，在同一目录内原子替换目标。不从旧文件复制权限、所有者、ACL 或扩展属性。
 6. 替换成功即将私有布尔值 `$moved` 从 `false` 置为 `true`，不清空路径或元数据，关闭并释放组件打开的读取流。此后 `getStream()` 和 `moveTo()` 均抛 `FileException`，文件名、声明大小和原始错误码仍可读。需要多份副本时由业务复制持久化文件。
@@ -227,7 +227,7 @@ public function getUploadedFile($name)
 
 **与 [PSR-7 UploadedFileInterface](https://www.php-fig.org/psr/psr-7/#36-psrhttpmessageuploadedfileinterface) 的差异。** 接口要求移动完成时移除原文件或流。这里保证当前对象只能成功保存一次，源路径在返回后仍可能存在，不保证立即移除。保存结果以目标提交为准，源路径的后续清理不参与返回值或异常判断。
 
-**异常契约。** 无效路径参数抛 `InvalidArgumentException`。组件检测到的上传错误、重复移动、源文件打开失败及上述文件操作失败抛 [FileException](src/Exception/FileException.php)，它直接继承 `\RuntimeException`。
+**异常契约。** 无效路径参数抛 `InvalidArgumentException`。上传错误、重复移动、长度不符及组件检测到的文件操作失败（例如 `fopen()` 返回 `false`）抛 [FileException](src/Exception/FileException.php)，它直接继承 `\RuntimeException`。组件不抑制 PHP Warning，也不替换错误处理器。调用方的错误处理器若先抛出 `ErrorException` 或其他异常，文件操作不会返回 `false`，组件清理已创建的中间文件后原样传播该异常。`catch (FileException)` 只处理组件报告的失败。
 
 **复用读取流。** 调用方可在保存前读取文件头，无需自行回卷。若还要保存，须保持流有效。提前 `close()` 或 `detach()` 属于调用错误，组件不预检底层资源、不重新打开源文件，也不将流自身的异常包装成 `FileException`。即使此时 `rewind()` 抛错，组件仍负责清理自己的中间文件并原样传播异常。
 
@@ -241,7 +241,8 @@ public function getUploadedFile($name)
 | 手动构造 | 以 `/data/source.txt` 为源，保存到 `/data/copy.txt` | 两份文件均存在，调用方决定何时删除源文件 |
 | 父目录缺失 | 移动失败，业务建好目录后用仍有效的源重试 | 首次不打开源文件、不创建目录，第二次可成功 |
 | 中间文件名冲突 | 独占创建失败 | 不调用 `discardTemporary()`，同名文件和原目标均不变 |
-| 首次打开源失败 | 创建中间文件后无法打开源文件 | 抛 `FileException`，清理本次中间文件，旧目标不变，未标记已移动 |
+| 首次打开源失败 | 创建中间文件后 `fopen()` 返回 `false` | 抛 `FileException`，清理本次中间文件，旧目标不变，未标记已移动 |
+| 错误处理器中断读取 | 打开源文件的 Warning 被转为 `ErrorException` 或业务异常 | 清理本次中间文件，保留旧目标，传出同一个异常对象。修复源文件后可重试 |
 | 调用方使流失效 | 对 `getStream()` 返回的流执行 `close()` 或 `detach()` 后再 `moveTo()` | 复用原流，传播流异常，清理本次中间文件，旧目标和移动标记不变 |
 | 复制中途失败 | 已复制 `ABC` 后写入失败，排除故障后重试 | 首次清理中间文件并保留旧目标，重试从头保存 `ABCDEF` |
 | 声明大小为 -1 | 手动构造 | 构造即抛 `InvalidArgumentException`，不访问文件 |
@@ -252,7 +253,7 @@ public function getUploadedFile($name)
 | 声明大小为 8 | 尝试覆盖内容为 `OLD` 的文件 | 长度校验失败，目标仍为 `OLD` |
 | 未声明大小 | 手动构造时传 `null` | 流大小为 6 时按 6 字节校验。流大小也未知时分块读到 EOF，要求每块完整写入 |
 | 目标为符号链接 | 尝试覆盖链接 | 链接及其指向的文件均保持不变 |
-| 已有只读文件 | 目录及系统允许替换只读普通文件 | 新文件沿用创建时的权限。若重命名被拒，旧文件保持不变并抛 `FileException` |
+| 已有只读文件 | 目录及系统允许替换只读普通文件 | 新文件沿用创建时的权限。若 `rename()` 返回 `false`，旧文件保持不变并抛 `FileException` |
 
 ## 4. Response 输出与失败处理
 
@@ -359,7 +360,7 @@ $response->end();
 
 **元数据只应用一次。** 完成必要的正文准备后，先调用原生 `status($this->getStatusCode(), $this->getReasonPhrase())`，再按集合顺序提交各字段（含 `Set-Cookie` 和显式 `Content-Length`）。所有状态共用同一提交流程。失败即停止，不重排或回滚。
 
-- `withStatus($code, $reasonPhrase)` 仅在短语为 `''` 时使用 `Status::getReasonPhrase($code) ?? ''`。显式短语原样保留，包括 `'0'`。无已知短语时向扩展传空串，由扩展决定报文中的默认文本。无需标记短语来源。
+- `withStatus($code, $reasonPhrase)` 先将状态码赋给 `int` 属性，仅在短语为 `''` 时使用 `Status::getReasonPhrase($this->statusCode) ?? ''`。例如传入 `'0204'` 后，读取、正文判断与提交均使用整数 `204`，默认短语为 `No Content`。业务负责传入合法状态码，组件不额外校验范围。显式短语原样保留，包括 `'0'`。无已知短语时向扩展传空串，由扩展决定报文中的默认文本。无需标记短语来源。
 - 每个字段只提交一次，调用 `$native->header((string) $name, count($values) === 1 ? $values[0] : $values)`。PHP 数组可能将纯数字字段名转为整数，传给扩展时转回字符串。空字符串和 `'0'` 均按原值提交。线上字段名格式化由扩展负责。
 - 具体 Response 的 `setCookie()` 在元数据可写时立即用 [Swoole\\Http\\Cookie::toString()](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_cookie.cc#L375-L432) 生成单条字段值，追加至 `Set-Cookie`。返回 `false` 时不追加，异常直接传播。有效期相关的 Max-Age 在构造字段时确定，长任务应在接近提交时设置。
 - [原生 Cookie 编码](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_cookie.cc#L177-L206) 将空值编码为删除指令，`'0'` 是有效值。删除客户端 Cookie 需匹配原 Path 和 Domain。`withoutHeader('Set-Cookie')` 只移除消息中的待发送字段。
@@ -414,7 +415,7 @@ $response->end();
 ```php
 private function statusAllowsBody(): bool
 {
-    return !in_array((int) $this->getStatusCode(), [204, 205, 304], true);
+    return !in_array($this->getStatusCode(), [204, 205, 304], true);
 }
 ```
 
@@ -525,7 +526,7 @@ private function statusAllowsBody(): bool
 
 | 配置项 | 默认值 | 初始化开始前 | Router::initialize() 内 | 初始化完成后 |
 | --- | --- | --- | --- | --- |
-| `namespacePrefix`、`controllerDir` | 空串 | 可设 | 已用于构建索引，不再修改 | 只读 |
+| `namespacePrefix`、`controllerDir` | 空串 | 可设 | 已确定加载方式和 Router 类名，不再修改 | 只读 |
 | `maxDepth` | 5 | 可设 | 可设 | 只读 |
 | `globalMode`、`pathInfoMode` | false | 可设 | 可设 | 只读 |
 | `httpExceptionHandler`、`routerNotFoundCallBack`、`methodNotAllowCallBack` | null | 可设 | 可设 | 只读 |
@@ -534,11 +535,20 @@ private function statusAllowsBody(): bool
 
 同一项以最后一次合法设置为准。只读是使用约定，`readonly` 仅限制配置引用的重新赋值。组件不复制、冻结或检测变更。
 
-**两个入口，同一次初始化。** 推荐在 WorkerStart 调用 `$dispatcher->initialize()`。也可以直接调用 `dispatch()`，首个请求承担初始化开销。两种入口复用同一实例的结果，成功后再次调用立即返回。每轮先在局部变量中构建完整 FileMap，再注册和编译 Router，成功后依次写入 `$controllerMap` 和 `$matcher`。不分目录懒加载，不在请求期间增量维护索引。
+**两个入口，同一次初始化。** 推荐在 WorkerStart 调用 `$dispatcher->initialize()`。也可以直接调用 `dispatch()`，首个请求承担初始化开销。两种入口复用同一实例的结果，成功后再次调用立即返回。每轮先在局部变量中按配置构建 FileMap 或跳过扫描，再注册和编译 Router，成功后依次写入 `$controllerMap` 和 `$matcher`。不分目录懒加载，不在请求期间增量维护索引。
 
 **FileMap。** `controllerDir` 与 `namespacePrefix` 对应，例如目录 `app/HttpController` 和命名空间 `App\HttpController`。递归枚举普通 `.php` 文件，不跟随子目录符号链接。每个 Dispatcher 使用自己的索引。键是小写相对类名，值是带命名空间、保留文件拼写的完整类名。例如 `Admin/UserProfile.php` 生成 `admin\userprofile` → `App\HttpController\Admin\UserProfile`，根目录 `Index.php` 生成 `index` → `App\HttpController\Index`。按文件名建表，不执行文件、不扫描类声明、不解析注解。重复的小写相对类名会使初始化抛出 `RouterError`。`maxDepth` 只在定位控制器时生效。
 
-空配置或空目录得到空索引，仍然可以注册回调路由。指定的目录不存在或遍历失败时，扫描异常直接传播。配置目录不会替代业务的自动加载规则，文件路径、类名和 PSR-4 映射须一致。`Router.php`、基类等文件也可出现在表中，定位时再判断继承关系和可实例化性。索引为空时，默认定位和映射到控制器的路径均返回 404，已加载的类也不能绕过索引。
+**未配置目录与空目录。** 两种情况都允许注册 Router，区别只影响控制器查找。
+
+| `controllerDir` | 初始化结果 | 控制器查找 |
+| --- | --- | --- |
+| 省略或 `''` | 跳过扫描，`$controllerMap = null` | 按第 5.4 节生成完整候选类名，用 `is_subclass_of()` 触发自动加载并检查继承关系 |
+| 已指定但没有 PHP 文件 | 空索引 `[]` | 没有可用控制器，即使类已加载也返回 404 |
+| 有 PHP 文件的目录 | 文件索引 | 仅对索引命中的候选类调用 `is_subclass_of()`，未命中不绕过索引 |
+| 指定目录不存在或遍历失败 | 扫描异常直接传播 | 本次不执行分发 |
+
+目录扫描不替代自动加载，文件路径、类名和 PSR-4 映射须一致。`Router.php`、基类等也可出现在表中，定位时再判断继承关系和可实例化性。
 
 **目录约定。** 业务保证目录内的 PHP 文件按 PSR-4 声明对应的类、接口、Trait 或枚举。配置文件、独立脚本和加载时会执行业务操作的文件放在目录外。例如 `Support.php` 只返回配置数组时，访问 `/support` 可能反复触发自动加载并执行该文件。FileMap 不解析源码，也不另建失败缓存。
 
@@ -566,7 +576,7 @@ final class Router implements RouterInterface
 
 **注册期间的 I/O。** Router 负责检查自己发起的操作。等待被取消、超时或读取失败时，业务可使用默认配置继续注册，也可抛出异常终止本轮初始化。Dispatcher 以扫描、注册和编译正常返回为成功条件，不根据协程上一次操作的取消状态推断注册结果。
 
-扫描、注册或编译抛出异常时，发起者收到原始异常。失败不发布 FileMap 或匹配器，下次独立调用从扫描开始重试。注册代码应可重试，业务已经修改的配置及外部副作用不回滚。
+扫描、注册或编译抛出异常时，发起者收到原始异常。失败不发布 FileMap 或匹配器，下次独立调用重新初始化。注册代码应可重试，业务已经修改的配置及外部副作用不回滚。
 
 等待者恢复时若另一次独立调用已成功完成初始化，可直接使用已发布的结果。等待者只关心当前是否就绪，Dispatcher 无需记录初始化批次或缓存上一轮异常。
 
@@ -580,7 +590,7 @@ final class Router implements RouterInterface
 
 **回调持有的引用。** 路由处理器和专用回调可能随 Worker 长期存活。不要捕获 `$routes` 或把它存入对象属性，否则注册期数据仍会被引用。静态注册方法中没有 `$this`，可用 `static function` 或显式传入业务对象的方法，组件不检查闭包捕获内容。
 
-**Worker reload。** 需要热更新时，父进程只创建未初始化的 Dispatcher，不预加载业务 Router 和待更新的控制器。新 Worker 主动初始化或首次分发时重新扫描目录、加载 Router 并编译规则。旧实例的 `initialize()` 不会刷新索引。组件不在 Worker 之间共享 Channel。
+**Worker reload。** 需要热更新时，父进程只创建未初始化的 Dispatcher，不预加载业务 Router 和待更新的控制器。新 Worker 主动初始化或首次分发时按需扫描已配置的目录、加载 Router 并编译规则。旧实例的 `initialize()` 不会刷新索引。组件不在 Worker 之间共享 Channel。
 
 | 修改位置 | 替换 Worker 后的预期 |
 | --- | --- |
@@ -686,15 +696,20 @@ final class Router implements RouterInterface
 
 **减少无效类查找。** 只对候选类路径检查 PHP 标识符格式，明显不合法的段不参与类加载，不限制最后一段作为 Action 的尝试。例如 `/user/0` 跳过 `User\0` 及其下的 Index，仍可在 `User` 上查找 Action `0`。此检查仅减少明显无效的查找，不枚举保留字，不查询文件系统或缓存未命中结果。`/article/iphone` 的末段仍是合法类名，动态参数应由显式路由提取。
 
-**类名拼接。** 初始化时用 `namespacePrefix` 生成 Router 类名和 FileMap 的完整类名。空前缀直接使用 `Router`、`Admin\User` 或 `Index`。每次分发只拼接相对类名。例如 `/admin/user/edit` 先尝试 `admin\user\edit` 及其目录下的 `index`，再尝试 `admin\user` 及其目录下的 `index`，此时 `edit` 作为 Action。根路径直接查询 `index`。
+**候选顺序。** 例如 `/admin/userProfile/detail` 依次尝试 `Admin\UserProfile\Detail`、`Admin\UserProfile\Detail\Index`、`Admin\UserProfile`、`Admin\UserProfile\Index`。前两项以 `index` 为 Action，后两项保留 `detail`。根路径只尝试 `Index`。以下两种模式共享这套顺序，`namespacePrefix` 为空时直接使用相对类名。
 
-**类名大小写。** 控制器相对类名以 `strtolower()` 查 FileMap，仅将命中的完整类名传给 `class_exists()`。`/userProfile/detail` 与 `/USERPROFILE/detail` 都能在首次请求找到 `UserProfile::detail()`，不依赖此前是否加载过该类。只对控制器类名忽略 ASCII 大小写，FastRoute 匹配路径和 Action 名称仍保留原始拼写。未命中时继续尝试规定的下一个候选，不执行文件探测或自动加载。
+**自动加载与大小写。** FastRoute 路径和 Action 保留原始拼写。控制器类名按配置处理。
 
-每种划分先检查同名类，再检查该命名空间的 Index。类路径为空时只检查根 Index。按顺序选定第一个存在的类后不因 Action 缺失改找其他类。Dispatcher、Controller 和 REST 均区分空串和 `'0'`。不把额外路径段隐式丢弃或转成参数，动态参数交给显式路由。
+- 未配置目录时，将相对类名的每一段首字母转为大写，保留其余拼写，拼接 `namespacePrefix` 后交给 `is_subclass_of()`。例如 `/userProfile/detail` 可找到 `UserProfile`，`/USERPROFILE/detail` 在区分大小写的文件系统上首次加载时可能找不到。调用方应遵循项目的 PSR-4 拼写。
+- 配置目录时用 `strtolower()` 查相对类名，命中后使用索引保存的完整类名，未命中直接尝试下一个候选。`/userProfile/detail` 与 `/USERPROFILE/detail` 都能在首次请求找到 `UserProfile::detail()`。
 
-**统一定位结果。** 定位阶段只解析类名和 Action。默认入口、固定目标和回调返回的路径共用同一规则，不传递来源标记。无候选类，或首个存在的类不可实例化、未继承 Controller 时，直接设置 404 并停止，不调用无关构造函数，不重新匹配路由或执行未命中回调。合法控制器构造或执行时抛出的异常按第 5.1 节与第 6.1 节处理。Router 本身的类型错误在第 5.2 节初始化时处理。
+Dispatcher、Controller 和 REST 均区分空串和 `'0'`。不把额外路径段隐式丢弃或转成参数，动态参数交给显式路由。
 
-**定位不写缓存。** Dispatcher 在 FileMap 中只读查找。选定首个存在的类后先检查继承关系，再用临时 `ReflectionClass` 检查可实例化性。进入默认执行策略并通过前置检查后，才通过 `static::class` 查询第 6.1 节的类级缓存。
+**首个可实例化的控制器优先。** 默认入口、固定映射和回调返回的路径使用同一顺序。类不存在、未继承 `Controller` 或不可实例化时继续尝试下一个候选，所有候选都不符合时返回 404。普通工具类、路由注册类和抽象基类不会遮蔽后面的控制器。定位时不调用构造函数，也不检查 Action。Router 注册类本身的类型错误仍按第 5.2 节处理。
+
+选定控制器后停止查找。缺失 Action 由该控制器的执行策略处理。构造或执行抛出的异常按第 5.1、6.1 节处理。两种情况均不再尝试其他控制器、不重新匹配路由。
+
+**定位不写缓存。** `is_subclass_of()` 可按类名触发自动加载，无需先调用 `class_exists()`。只对 `Controller` 子类创建临时 `ReflectionClass`，检查可实例化性并取得声明名。Dispatcher 不缓存路径、候选类名、资格判断或查找失败结果。进入默认执行策略并通过前置检查后，才通过 `static::class` 查询第 6.1 节的类级缓存。
 
 **参数跟随请求。** Router 只返回匹配结果。Dispatcher 将变量原样交给当前 Request，回调、控制器钩子和 Action 直接从同一个 Request 读取。回调返回控制器路径时不再次匹配，参数保持为入口路由的变量。变量不写入 GET、POST、Attribute 或协程 Context，也不自动展开为 Action 实参。
 
@@ -716,12 +731,22 @@ final class Router implements RouterInterface
 | `/admin/report` | `Admin\Index::report()` |
 | `/admin/user/0` | 尝试 Action `0`，未找到时调用 `actionNotFound('0')` |
 | `/admin/user/edit/42` 或 `/admin/user/edit/42/abc`，默认入口 | 404，不截断到 `edit()` |
-| `/router`，默认入口、固定映射或回调目标 | Router 类未继承 Controller，均返回 404 |
+| `/router`，默认入口、固定映射或回调目标 | 跳过未继承 Controller 的 Router，示例中没有 `Router\Index` 或根 `Index`，返回 404 |
 | `/a/b/c/d/e/f/g`，`maxDepth=5` | 两种划分均超深，返回 404，控制器类查找次数为 0 |
 
 若 `GET /admin/user/edit/{id}` 映射到 `/admin/user/edit`，请求 `/admin/user/edit/42` 时执行 `Admin\User::edit()`。`onRequest()` 和 `edit()` 都可用 `$this->request()->getRouteParam('id')` 取得 `'42'`。Dispatcher 调用 `__hook()`，控制器依次调用 `onRequest('edit')`、`edit()`、`afterAction('edit')`。
 
-**同名优先级。** 另设 `Admin` 与 `Admin\Index` 两个控制器同时存在。无论默认入口还是显式目标，`/admin/index` 均格式化为 `/admin`，优先执行 `Admin::index()`。只有不存在 `Admin` 类时才尝试 `Admin\Index::index()`。`/admin/index/index` 只去掉最后一个 `index`，与 `/admin/Index` 一样定位到 `Admin\Index::index()`。同理，根目录的 `/index/index` 定位到 `Index::index()`。类名匹配忽略 ASCII 大小写，默认 Action 按方法名的实际拼写匹配。
+**候选冲突。** 下面各行独立，Composer 和 FileMap 两种模式使用相同规则。
+
+| 路径 | 已有类和方法 | 预期结果 |
+| --- | --- | --- |
+| `/base` | 抽象 `Base` 和具体 `Base\Index` | `Base\Index::index()` |
+| `/router` | 普通 `Router`、`Index::router()`，无 `Router\Index` | `Index::router()` |
+| `/hidden` | 构造方法私有的 `Hidden`、`Index::hidden()`，无 `Hidden\Index` | `Index::hidden()` |
+| `/orderReport` | `OrderReport` 可实例化但缺少 `index()`，另有 `Index::orderReport()` | 由 `OrderReport` 处理缺失的 Action，默认 404 |
+| `/broken` | `Broken` 构造函数抛异常 | 按分发异常处理，不尝试 `Index::broken()` |
+
+**同名优先级。** 另设 `Admin` 与 `Admin\Index` 两个控制器同时存在。无论默认入口还是显式目标，`/admin/index` 均格式化为 `/admin`，优先执行 `Admin::index()`。只有 `Admin` 缺失或不符合控制器条件时才尝试 `Admin\Index::index()`。`/admin/index/index` 只去掉最后一个 `index`，与 `/admin/Index` 一样定位到 `Admin\Index::index()`。同理，根目录的 `/index/index` 定位到 `Index::index()`。使用 FileMap 时类名匹配忽略 ASCII 大小写，默认 Action 按方法名的实际拼写匹配。
 
 **子控制器与 Action 同名。** 假设同时存在 `User\Detail::index()` 与 `User::detail()`。直接访问 `/user/detail` 和将 `/profile` 映射到 `/user/detail` 均优先执行 `User\Detail::index()`。映射字符串指定路径，遵循相同的类优先顺序。业务需要区分两个入口时，应避免路径重名。 例如后来新增 `User\Detail` 类，已有 `/profile` 映射也会转向该类。组件不记录曾经解析到的类或方法。
 
@@ -838,7 +863,7 @@ final class Article extends Controller
 
 **XML 每次按本次参数解析。** `xml()` 用当前 `options`、`className` 和原绑定正文调用 `simplexml_load_string()`，不缓存参数、可变对象或失败结果，解析失败仍返回 `false`。需要共享同一对象时保存局部变量。JSON 沿用每个控制器一次解析的数组缓存，空值、标量和非法输入返回 `[]`。
 
-语义等同于 `isset` 的单项查询可用 `?? null`。`getAttribute()` 和 `getRequestParam()` 仍区分键缺失与显式 `null`。`withoutAttribute()` 直接 `unset` 后返回当前对象。
+语义等同于 `isset` 的单项查询可用 `?? null`。`getAttribute()` 和 `getRequestParam()` 仍区分键缺失与显式 `null`。`withoutAttribute()` 直接 `unset` 后返回当前对象。 `getRequestParam()` 在遍历前判断参数数量，单键和多键共用查找逻辑，按传入值取参数名，兼容 `getRequestParam(key: 2)`。
 
 **Header 输入约定。** 构造消息、替换和追加字段时，调用方提供合法的字段名和字符串或非空字符串数组。外部输入中的非法换行等由调用方在写入前处理。组件信任 Swoole 已解析的请求头，不另设字段校验、清洗或去重逻辑。空数组不属于约定输入，不专门抛异常，也不赋予删除语义。删除请用 `withoutHeader()`。数值由调用方显式转为字符串，例如 `withHeader('Content-Length', (string) strlen($body))`。单值和列表元素遵守同一约定，不依赖 PHP 隐式转换。提交时不专门跳过空数组，避免给非法输入定义第二种删除行为。
 
@@ -911,22 +936,23 @@ Set-Cookie: b=2
 | --- | --- |
 | 请求与正文 | 无参请求默认 `GET /`，原生请求保留实际方法。读取参数、上传元数据和析构不触发正文加载。首次成功绑定后保留原流，转换结果与原文分开传递。路由、GET、POST 同名时各自保留原值，`getRequestParam()` 只合并 POST 和 GET，POST 优先 |
 | 只读请求流 | 原生请求和无参请求默认使用 `StringStream`。验证空串、`'0'`、二进制字节、分段读取、三种定位、重复转字符串、写入拒绝和关闭后不再加载。自定义流直接绑定，既不改变可写性也不替换实例 |
-| 上传 | 未访问时不创建上传集合，按键与完整读取共用结果，显式空集合阻止原生加载。两种结构仅转换元数据，跳过未选文件，保留原键、零字节文件和其他错误项。校验目标并独占创建中间文件后才取源流。新建和替换均不指定权限，业务可在保存成功后自行设置。替换前失败保留旧目标，源有效时可从头重试。部分读取后可完整保存一次，成功后关闭读取流，禁止再取流或移动。验证零字节、短源、超长源、整块边界和未知长度。写满已知长度仍未确认 EOF 时只请求 1 字节。单次原生复制不超过 1 MiB，复制失败或无进展时终止并清理，分块复制的内存占用不随文件大小线性增长 |
+| 上传 | 未访问时不创建上传集合，按键与完整读取共用结果，显式空集合阻止原生加载。两种结构仅转换元数据，跳过未选文件，保留原键、零字节文件和其他错误项。校验目标并独占创建中间文件后才取源流。新建和替换均不指定权限，业务可在保存成功后自行设置。错误处理器抛出的异常原样传播，替换前失败保留旧目标，源有效时可从头重试。部分读取后可完整保存一次，成功后关闭读取流，禁止再取流或移动。验证零字节、短源、超长源、整块边界和未知长度。写满已知长度仍未确认 EOF 时只请求 1 字节。单次原生复制不超过 1 MiB，复制失败或无进展时终止并清理，分块复制的内存占用不随文件大小线性增长 |
 | 源文件生命周期 | 释放 UploadFile 不主动关闭外部仍持有的流，移动成功后立即关闭。调用方提前关闭或分离源流后再保存，组件只清理已创建的中间文件，传播原异常，不重开源流。组件不删除源文件。Swoole 释放原生 Request 时清理登记的临时路径，持久化目标保持完整。手动提供的源路径由调用方清理 |
-| 业务与响应 | 普通响应只提交一次。`withStatus(202, 'Queued')` 在 HTTP/1.1 下提交 `202 Queued`。业务异常不自动清空正文、重置元数据或触发第二次提交。流式输出中断不自动构造错误响应 |
+| 业务与响应 | 普通响应只提交一次。状态码属性保存整数，默认短语、正文判断及提交共用同一个值。`withStatus(202, 'Queued')` 在 HTTP/1.1 下提交 `202 Queued`。业务异常不自动清空正文、重置元数据或触发第二次提交。流式输出中断不自动构造错误响应 |
 | 响应缓冲 | 普通写入、仅导出头和提交均不创建流。首次取流保留完整正文并定位到末尾，后续遵从流游标。显式换流替换已有字符串。只读流可直接提交。提交前写入只读流或发生短写均抛错，保留缓冲模式和提交机会。捕获后替换正文可只提交新内容。提交后写入直接返回 `false`，仍能导出正文 |
 | 输出 | `write()` 不识别业务格式。正文模式互斥，重定向只修改元数据。文件仅允许成功选择一次，再选抛 `LogicException`。首次路径检查失败可修正后再选。缺少原生对象时不读取正文或消耗提交机会。加密在写入前完成，逻辑结束后禁止换流和分离。分离不转交未提交内容，接管失败不恢复旧响应 |
 | 分离接管 | 分开验证创建失败与创建成功后发送失败。原生 `create()` 返回 `false` 时组件抛 `RuntimeException`，原生创建成功后 `end()` 返回 `false` 时提交结果为 `false`。触发条件见第 8 节 |
 | Chunk | 单向启用，首次有效块应用元数据失败进入 `STATUS_REAL_END`，不写正文，禁止再次提交。应用成功即锁定。原生写入失败不重放，后续写入仍可调用，最终提交独立返回结果。首块前 204、205、304 下写非空数据抛 `LogicException`，不锁定元数据 |
 | HTTP 报文 | 组件按状态码抑制 204、205、304 正文。第 5.5 节示例中，已授权和未授权的 HEAD 请求都不执行 GET Action，均无正文。按业务约定正确处理后，同一连接的下一条响应可独立解析 |
-| 统一初始化 | 主动初始化与自动分发并发进入同一实例时只扫描和注册一次。Router 挂起时等待者看不到半成品。无关操作被取消后仍可成功注册。Router 主动抛出异常时不发布初始化结果。扫描或注册失败后下一次独立调用可重试，取消等待者不影响其他请求。无 Router 时同样复用已建索引 |
+| 统一初始化 | 主动初始化与自动分发并发进入同一实例时只初始化一次，未配置目录时不扫描。Router 挂起时等待者看不到半成品。无关操作被取消后仍可成功注册。Router 主动抛出异常时不发布初始化结果。扫描或注册失败后下一次独立调用可重试，取消等待者不影响其他请求。无 Router 时同样复用已建索引 |
 | 路由匹配 | 每个 Request 只分发一次。初始化失败直接传播，后续独立请求可重试，成功后复用。无 Router 按未命中处理。组件保留编译后的匹配器，不保留注册期 Collector。命中后先将路由参数交给 Request，路由回调及其选中的控制器读取相同的值。无参数时返回空数组，独立请求之间互不影响。默认关闭 `pathInfoMode`，保留末段点号和 `index`。两种模式在 FastRoute 中可匹配不同路径，空路径均匹配 `/` |
-| 配置与 reload | 构造参数、`getConfig()` 和静态注册共享配置。首个请求也使用注册完成后的策略。父进程未加载业务类时，新 Worker 初始化时重建 FileMap 和匹配器 |
+| 配置与 reload | 构造参数、`getConfig()` 和静态注册共享配置。首个请求也使用注册完成后的策略。父进程未加载业务类时，新 Worker 初始化时按配置重建 FileMap 和匹配器 |
 | 控制器路径 | 两种模式回退时均将 `/a/b.html` 和 `/a/b.php` 定位到 `/a/b`。多点路径 `/a/b.v1.html` 只去掉 `.html`。末段以点开头时保留原路径，验证显式路由、动态参数和默认回退均不误入上级入口。固定和回调映射各自按新目标格式化一次，不改写原 URI |
 | 方法大小写 | 构造、修改与导出保留方法原值。手动设置的混合大小写方法能命中同名路由。`get` 不匹配 GET 路由，REST 的 `getDetail` 不匹配 `GETDetail` |
 | 路由结果 | 专用回调保留传入形式和对象身份，初始化期间传 `null` 后恢复对应默认行为，同名字符串在 FastRoute 中作为路径。两种 `globalMode` 和 `pathInfoMode` 下，命中固定目标 `''` 均按分发异常处理，`'/'` 和 `'0'` 均有效。路由回调无返回值、返回空串或布尔值均停止分发。请求处理阶段有异常处理器时忽略其返回值，未注册时原样抛出异常，不自动写入错误响应。普通路径未命中按第 5.1 节处理，星号不回退控制器。方法不匹配时默认 405 携带 `Allow`，自定义回调收到相同方法列表并接管响应 |
-| 控制器 | 完整消费路径，所有入口找不到有效控制器时均返回 404。缺失 Action 默认只设 404，REST 缺少方法不回退普通入口。超深路径不触发控制器类加载，非法类名段不影响末段作为 Action。一次分发最多执行一个独立控制器实例。`__hook()` 为 `final` 且无参，默认策略无参调用 Action。REST 对相同逻辑名称按请求方法分别生成 `GETDetail` 和 `POSTDetail`。验证 `getActionName()` 为 `final`，其返回值与执行策略、钩子及缺失处理的名称一致，`'0'` 可定位 `GET0`。默认入口排除 `__` 前缀和生命周期钩子，Action 与 `afterAction()` 的异常分别交给 `onException()`，`__hook(): void` 不保留返回值，默认重新抛出业务异常 |
-| 常驻缓存 | 预热后改变订单 ID、访问同一控制器的不同大小写拼写、查询不存在的类和 Action，索引、反射键与 Action 集合均保持不变。未命中的候选不触发自动加载。空索引不允许已加载类绕过检查 |
+| 控制器 | 两种加载模式均跳过非控制器、抽象类和不可实例化类。完整消费路径，所有入口找不到有效控制器时均返回 404。缺失 Action 默认只设 404，REST 缺少方法不回退普通入口。超深路径不触发控制器类加载，非法类名段不影响末段作为 Action。一次分发最多执行一个独立控制器实例。`__hook()` 为 `final` 且无参，默认策略无参调用 Action。REST 对相同逻辑名称按请求方法分别生成 `GETDetail` 和 `POSTDetail`。验证 `getActionName()` 为 `final`，其返回值与执行策略、钩子及缺失处理的名称一致，`'0'` 可定位 `GET0`。默认入口排除 `__` 前缀和生命周期钩子，Action 与 `afterAction()` 的异常分别交给 `onException()`，`__hook(): void` 不保留返回值，默认重新抛出业务异常 |
+| 无目录自动加载 | 主动和首次分发初始化均可用。按命名空间逐段转换首字母，固定路由、回调返回路径及默认控制器均可定位。非法类名和超深路径不触发相应类查找 |
+| FileMap 与常驻缓存 | 预热后改变订单 ID、访问同一控制器的不同大小写拼写、查询不存在的类和 Action，索引、反射键与 Action 集合均保持不变。未命中的候选不触发自动加载。空索引不允许已加载类绕过检查 |
 | Action 缓存 | 默认策略下同一具体类复用方法名集合，父子类互不覆盖。基类方法改为公开或改变大小写后仍被排除，业务父类的合格方法仍可调用。空集合不重复扫描，未命中的任意方法名不写入缓存。REST 用实际方法名查表。即使已命中缓存，下一个请求仍先执行自己的 `onRequest()` |
 | 自定义执行 | 覆盖 `__executeAction()` 后自行决定是否及何时调用 `onRequest()`，基类不重复调用。可直接调用有参方法。自定义策略未使用两个缓存时，分发过程不会为该类写入任何缓存项。提前返回、未命中或抛错时仍由基类执行一次收尾 |
 | 消息构造 | 传入第三方 URI 和流后，`getUri()` 和 `getBody()` 分别返回传入的实例。构造时按 URI 补缺失的 Host，保留显式 Host。显式传流不触发 `createBody()`，未传时仍延迟创建 |
@@ -943,7 +969,7 @@ Set-Cookie: b=2
 - **注册期资源。** FastRoute 的 DataGenerator 在生成匹配数据后仍可持有注册记录。第 5.2 节缩短了组件持有这些对象的时间，实际节省量取决于路由表和业务引用，尚未测量。
 - **原生临时文件。** [6.2.0](https://github.com/swoole/swoole-src/blob/v6.2.0/ext-src/swoole_http_request.cc#L185-L199)、[6.2.4](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_http_request.cc#L211-L229) 和 [6.3.2](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_request.cc#L249-L276) 的源码均在原生 Request 释放时遍历临时路径并尝试删除。
 - **上传生命周期实测。** PHP 8.4.27、Swoole 6.2.4 下以 multipart 上传 `ABCDEF`，两种 `http_parse_files` 配置结果一致。回调内执行 `end()` 后临时路径仍在。保留原生 Request 时下一次请求仍能看到该路径，释放后路径消失。仅保留 UploadFile 时路径未保留。使用当时的组件保存后，目标仍为 `ABCDEF`。这些观察验证了原生清理时机，未验证第 3.5 节新增的一次性使用约束。
-- **控制器自动加载。** Composer 可能在常驻进程内记录未命中的类名。FileMap 将控制器自动加载限制在实际文件对应的有限候选集内。固定的 Router 类名仍按配置查找。组件不修改 Composer 的全局配置或私有缓存。使用权威类映射时，新增文件还需要更新类映射并确保 Worker 加载新映射。
+- **控制器自动加载。** 未配置目录且允许任意路径回退时，Composer 可能随不同请求持续记录未命中的类名。可配置目录，或用显式路由和 `globalMode` 将动态参数与控制器路径分开。FileMap 将控制器自动加载限制在实际文件对应的有限候选集内。固定的 Router 类名仍按配置查找。组件不修改 Composer 的全局配置或私有缓存。使用权威类映射时，新增文件还需要更新类映射并确保 Worker 加载新映射。
 - **大文件复制。** 开启 `SWOOLE_HOOK_FILE` 的本地对照中，文件由 8 MiB 增至 64 MiB 时，1 MiB 分块复制的进程峰值 RSS 约为 43 MiB，单次复制整个文件则由约 50 MiB 升至 106 MiB。保留分块复制，数值仅供说明。
 - **复制方式对照。** PHP 8.4.27、Swoole 6.2.4 开启 `SWOOLE_HOOK_ALL`，同机 32 MiB 临时文件、每块 1 MiB。两轮 `fread()` 加 `fwrite()` 约 45–53 ms，分块 `stream_copy_to_stream()` 约 6.3 ms。仅比较本地复制，未包含上传解析、目录操作或并发负载。
 - **普通响应缓冲对照。** 同机用预先生成的字符串模拟写入和读取提交内容。60 字节单次写入重复 20,000 轮，SplStream 约 28.5 ms，字符串约 2.9 ms。每轮连续写入 32 块 64 KiB，100 轮分别约 39.2 ms 和 18.9 ms。未计入编码和网络发送，不能据此推算请求吞吐量。
@@ -1079,6 +1105,7 @@ class ServerRequest extends Request implements ServerRequestInterface
     protected createUploadedFiles(): array
 
 class Response extends Message implements ResponseInterface
+    private int $statusCode = 200
     getStatusCode()
     withStatus($code, $reasonPhrase = '')
     getReasonPhrase(): string
@@ -1511,7 +1538,7 @@ return true;
 class Dispatcher
     private \FastRoute\Dispatcher|false|null $matcher = null
     private ?\Swoole\Coroutine\Channel $waitInit = null
-    private array $controllerMap = []    // 小写相对类名 => 完整类名
+    private ?array $controllerMap = null    // null 直接自动加载，数组按小写相对类名查完整类名
     private readonly DispatcherConfig $config
 
     __construct(DispatcherConfig $config = new DispatcherConfig())
@@ -1521,11 +1548,12 @@ class Dispatcher
     protected controllerExecutor(Request $request, Response $response, string $path)
     protected onException(\Throwable $throwable, Request $request, Response $response)
 
-    private buildControllerMap(): array
+    private buildControllerMap(): ?array
     private buildRouter(): \FastRoute\Dispatcher|false
     private resolveRoute(Request $request, Response $response): ?string
     private resolveController(string $path): ?array
     private findControllerClass(string $relative): ?string
+    private loadControllerClass(string $relative): ?string
 
 final class DispatcherConfig
     private string $namespacePrefix = ''
@@ -1563,7 +1591,7 @@ interface AbstractInterface\RouterInterface
 
 `DispatcherConfig` 是普通 PHP 类，构造参数支持命名传入。构造和 `setNamespacePrefix()` 共用一次首尾反斜杠清理逻辑，读取时直接返回已整理的值。构造通过 `setMaxDepth()` 设置深度，负数抛 `InvalidArgumentException`。设为 0 时仅允许根 `Index`，例如 `/` 对应 `Index::index()`，`/hello` 尝试 `Index::hello()`，`/user/detail` 超深返回 404。三个回调通过各自的 `?callable` Setter 原样保存或清除，见第 5.2 节。所有 Setter 返回当前实例。调用方负责将配置来源转换为正确的参数类型。组件不提供数组灌入、反射映射或配置导出。
 
-`initialize()` 统一控制两种入口。`buildControllerMap()` 按第 5.2 节返回小写相对类名到完整类名的映射。`buildRouter()` 返回 `false` 或编译后的匹配器。两个方法都不直接更新 Dispatcher 的就绪状态。
+`initialize()` 统一控制两种入口。`buildControllerMap()` 按第 5.2 节返回索引，未配置目录时返回 `null`。`buildRouter()` 返回 `false` 或编译后的匹配器。两个方法都不直接更新 Dispatcher 的就绪状态。
 
 ```php
 use Swoole\Coroutine\Channel;
@@ -1599,7 +1627,7 @@ public function initialize(): void
 
 1. `dispatch()` 仅在 `$matcher === null` 时调用 `initialize()`，成功后才进入 `try`。`resolveRoute()` 返回 `null` 即停止，返回路径才调用 `controllerExecutor()`。
 2. `resolveRoute()` 先取得入口路径。无 Router 时直接使用 `NOT_FOUND`，否则按配置计算匹配路径并调用 `$this->matcher->dispatch($request->getMethod(), $path)`。`FOUND` 分支见下方片段。三类路由回调共用一次返回值判断。返回给执行器的路径已按第 5.3 节格式化。
-3. `resolveController()` 按第 5.4 节拆分候选路径，`findControllerClass()` 按相对类名查询 FileMap，只对命中的完整类名调用 `class_exists()`，返回首个存在的类名。选定后执行下方检查，返回 `[class-string<Controller>, string]` 或 `null`。后者由执行器设置 404。
+3. `resolveController()` 按第 5.4 节拆分候选路径，`findControllerClass()` 依次尝试同名类和目录下的 `Index`。`loadControllerClass()` 只返回可实例化的 `Controller` 子类声明名。`resolveController()` 返回 `[class-string<Controller>, string]` 或 `null`，后者由执行器设置 404。
 4. 执行器创建一个控制器并调用 `__hook()`。初始化之后的分发异常交给 `onException()`，没有注册处理器时原样抛出。
 
 `resolveRoute()` 的 `FOUND` 分支先检查注册值。固定路径直接进入路径格式化，只有回调的返回值参与第 5.1 节的停止判断。
@@ -1613,16 +1641,24 @@ if ($handler === '') {
 $target = is_string($handler) ? $handler : $handler($request, $response);
 ```
 
-`resolveController()` 在两种划分中选定 `$class` 和 `$action` 后按下列代码返回。这里的 `$class` 使用索引中保存的文件拼写，临时反射用完即释放。
+`loadControllerClass()` 在查找每个候选类时检查资格。返回 `null` 时由上层继续尝试，下列逻辑不读取 Action 缓存。
 
 ```php
-if ($class === null || !is_subclass_of($class, Controller::class)) {
-    return null;
+private function loadControllerClass(string $relative): ?string
+{
+    if ($this->controllerMap === null) {
+        $prefix = $this->config->getNamespacePrefix();
+        $class = ($prefix === '' ? '' : $prefix . '\\') . ucwords($relative, '\\');
+    } else {
+        $class = $this->controllerMap[strtolower($relative)] ?? null;
+    }
+
+    if ($class === null || !is_subclass_of($class, Controller::class)) {
+        return null;
+    }
+    $reflection = new \ReflectionClass($class);
+    return $reflection->isInstantiable() ? $reflection->getName() : null;
 }
-if (!(new \ReflectionClass($class))->isInstantiable()) {
-    return null;
-}
-return [$class, $action];
 ```
 
 ### 9.6 控制器生命周期与两个静态缓存
@@ -2017,9 +2053,9 @@ final class Payment extends Controller
 
 #### 9.8.6 原生请求入口 · `server.php`
 
-每个请求新建 Request 和 Response，Dispatcher 复用已注册的路由。示例用第 9.8.3 节的上传保存失败说明如何注册业务异常处理器。本例约定 `FileException` 只来自写入响应之前的 `moveTo()`，因此可以记录错误并设置 500。其他异常继续抛出，避免把已选择的下载或已开始的分块输出误当成可重写的响应。
+每个请求新建 Request 和 Response，Dispatcher 复用已注册的路由。示例用第 9.8.3 节的上传保存失败说明如何注册业务异常处理器。本例约定 `FileException` 只来自写入响应之前的 `moveTo()`，因此可以记录错误并设置 500。错误处理器把 Warning 转换为 `ErrorException` 时，该异常也和其他非 `FileException` 异常一样继续向外传播，避免把已选择的下载或已开始的分块输出误当成可重写的响应。
 
-在启动服务前创建 Dispatcher，传入与命名空间对应的控制器目录。示例在 HTTP Worker 启动时主动初始化。省略整个 `workerStart` 回调即可改用首次 `dispatch()` 自动初始化，两种方式共用同一份结果。
+在启动服务前创建 Dispatcher，示例传入与命名空间对应的控制器目录。省略 `controllerDir` 即可改用 Composer 直接自动加载，其他调用保持不变。示例在 HTTP Worker 启动时主动初始化。省略整个 `workerStart` 回调即可改用首次 `dispatch()` 自动初始化，两种方式共用同一份结果。
 
 ```php
 <?php
@@ -2098,7 +2134,8 @@ curl -i -X DELETE "$base/products"
 | `GET /orders/42?id=9` | Router → Request → `Order::detail()` | 200，`{"code":200,"result":{"id":"42"},"msg":"ok"}` |
 | `GET /orders/0?id=9` | `Order::detail()` | `result.id` 为字符串 `"0"`，查询参数 `id` 仍为 `"9"` |
 | `POST /attachments`，文件字段为 `attachment` | `Attachment::upload()` → `moveTo()` | 201，`result.key` 为本次生成的文件键 |
-| `POST /attachments`，有效上传但目标目录不可写 | `moveTo()` 抛 `FileException`，第 9.8.6 节的处理器记录并设置 500 | 处理器正常返回，服务入口提交一次 500，不写入成功结果 |
+| `POST /attachments`，有效上传但目标目录不可写且 `fopen()` 返回 `false` | `moveTo()` 抛 `FileException`，第 9.8.6 节的处理器记录并设置 500 | 处理器正常返回，服务入口提交一次 500，不写入成功结果 |
+| 同一保存操作，业务错误处理器将 Warning 转为 `ErrorException` | 第 9.8.6 节的处理器原样抛出 | 服务入口记录异常，不执行正常提交，不保证返回 500 |
 | `POST /attachments`，缺少文件 | 上传校验提前返回 | 400，不创建目标文件 |
 | `GET /attachments/{key}`，用上传结果替换占位符 | `Attachment::download()` → 文件提交 | 200，正文与上传文件一致。格式合法但文件不存在时返回 404 |
 | `GET /export.csv` | 精确匹配 → `Order::export()` | 200，依次收到表头和两行 CSV，每行以 CRLF 结尾 |

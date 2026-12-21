@@ -6,7 +6,7 @@ use Psr\Http\Message\ResponseInterface;
 
 class Response extends Message implements ResponseInterface
 {
-    private $statusCode = 200;
+    private int $statusCode = 200;
     private string $reasonPhrase = 'OK';
 
     public function getStatusCode()
@@ -17,7 +17,7 @@ class Response extends Message implements ResponseInterface
     public function withStatus($code, $reasonPhrase = '')
     {
         $this->statusCode = $code;
-        $this->reasonPhrase = $reasonPhrase === '' ? (Status::getReasonPhrase($code) ?? '') : $reasonPhrase;
+        $this->reasonPhrase = $reasonPhrase === '' ? (Status::getReasonPhrase($this->statusCode) ?? '') : $reasonPhrase;
         return $this;
     }
 

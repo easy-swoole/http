@@ -77,12 +77,52 @@ final class DispatcherInitializationTest extends TestCase
         }
     }
 
-    public function testEmptyDirectorySettingDisablesControllerLookupEvenForLoadedClasses(): void
+    public function testOmittedDirectoryUsesAutoloadForRoutesAndDefaultControllers(): void
     {
-        $this->assertTrue(class_exists(Fixtures\Concurrent\Team\Index::class));
         $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX));
-        $this->assertSame('404:', self::dispatch($dispatcher, '/ready'));
-        $this->assertSame('404:', self::dispatch($dispatcher, '/team/show'));
+        $this->assertSame('200:team', self::dispatch($dispatcher, '/ready'));
+        $this->assertSame('200:team', self::dispatch($dispatcher, '/team/show'));
+        $this->assertSame('404:', self::dispatch($dispatcher, '/team/SHOW'));
+        $this->assertSame('404:', self::dispatch($dispatcher, '/router'));
+
+        $dispatcher = new Dispatcher(new DispatcherConfig(__NAMESPACE__ . '\\Fixtures\\Dispatch'));
+        $dispatcher->initialize();
+        $this->assertSame('200:42', self::dispatch($dispatcher, '/orders/42'));
+        $this->assertSame('200:default', self::dispatch($dispatcher, '/orderReport/detail'));
+        $this->assertSame('200:index', self::dispatch($dispatcher, '/index'));
+        $this->assertSame('200:router-action', self::dispatch($dispatcher, '/router'));
+    }
+
+    public function testAutoloadUsesClassSegmentsInOrderWithoutChangingTheAction(): void
+    {
+        $prefix = __NAMESPACE__ . '\\Fixtures\\Missing';
+        $dispatcher = new Dispatcher(new DispatcherConfig($prefix, maxDepth: 3));
+        $dispatcher->initialize();
+        $lookups = [];
+        $spy = static function (string $class) use (&$lookups, $prefix): void {
+            if (str_starts_with($class, $prefix . '\\')) {
+                $lookups[] = $class;
+            }
+        };
+        spl_autoload_register($spy, true, true);
+        try {
+            $this->assertSame('404:', self::dispatch($dispatcher, '/admin/userProfile/show'));
+            $this->assertSame([
+                $prefix . '\\Admin\\UserProfile\\Show',
+                $prefix . '\\Admin\\UserProfile\\Show\\Index',
+                $prefix . '\\Admin\\UserProfile',
+                $prefix . '\\Admin\\UserProfile\\Index',
+            ], $lookups);
+
+            $lookups = [];
+            $this->assertSame('404:', self::dispatch($dispatcher, '/bad-name/show'));
+            $this->assertSame('404:', self::dispatch($dispatcher, '/a/b/c/d/e'));
+            $this->assertSame([], $lookups);
+            $this->assertSame('404:', self::dispatch($dispatcher, '/'));
+            $this->assertSame([$prefix . '\\Index'], $lookups);
+        } finally {
+            spl_autoload_unregister($spy);
+        }
     }
 
     public function testScanFailureDoesNotRegisterRouterAndCanRetry(): void
@@ -109,6 +149,7 @@ final class DispatcherInitializationTest extends TestCase
 
     public function testOnlyANewDispatcherSeesFilesAddedAfterInitialization(): void
     {
+        $this->assertTrue(class_exists(Fixtures\Concurrent\Team\Index::class));
         $dir = sys_get_temp_dir() . '/http-map-' . bin2hex(random_bytes(8));
         mkdir($dir);
         try {
@@ -179,20 +220,25 @@ final class DispatcherInitializationTest extends TestCase
     public static function concurrentCases(): iterable
     {
         yield 'automatic' => [false, false, false];
+        yield 'automatic without a directory' => [false, false, false, ''];
         yield 'explicit and automatic' => [true, false, false];
         yield 'registration failure' => [false, true, false];
         yield 'canceled waiter' => [false, false, true];
     }
 
     #[DataProvider('concurrentCases')]
-    public function testConcurrentInitialization(bool $explicit, bool $fail, bool $cancel): void
-    {
-        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: self::DIR));
+    public function testConcurrentInitialization(
+        bool $explicit,
+        bool $fail,
+        bool $cancel,
+        string $directory = self::DIR
+    ): void {
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: $directory));
         $before = Router::$registrations;
         $results = [];
         try {
             Coroutine\run(static function () use ($dispatcher, $explicit, $fail, $cancel, &$results): void {
-                // Pause inside registration, after scanning but before publishing either result.
+                // Pause during registration before the dispatcher is ready.
                 Router::$gate = new Channel(1);
                 $ids = [];
                 for ($i = 0; $i < 8; $i++) {
@@ -219,7 +265,7 @@ final class DispatcherInitializationTest extends TestCase
         $expected = array_fill(0, 8, $fail ? 'Dispatcher not initialized' : '200:team');
         if ($fail) {
             $expected[0] = 'Registration failed';
-            $this->assertSame([], (new \ReflectionProperty($dispatcher, 'controllerMap'))->getValue($dispatcher));
+            $this->assertNull((new \ReflectionProperty($dispatcher, 'controllerMap'))->getValue($dispatcher));
         }
         if ($cancel) {
             $expected[1] = 'Dispatcher not initialized';

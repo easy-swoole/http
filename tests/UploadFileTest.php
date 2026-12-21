@@ -151,6 +151,30 @@ final class UploadFileTest extends TestCase
         $this->assertSame('ok', file_get_contents($this->target));
     }
 
+    public function testWarningHandlerExceptionPropagatesAfterTemporaryFileCleanup(): void
+    {
+        $source = $this->dir . '/later';
+        $file = new UploadFile($source, 2, UPLOAD_ERR_OK);
+        foreach ([new \ErrorException('read failed'), new \LogicException('custom handler')] as $original) {
+            set_error_handler(static function () use ($original): never {
+                throw $original;
+            }, E_WARNING);
+            try {
+                $file->moveTo($this->target);
+                $this->fail('Expected the error handler to interrupt the upload');
+            } catch (\Exception $error) {
+                $this->assertSame($original, $error);
+            } finally {
+                restore_error_handler();
+            }
+            $this->assertOriginal();
+        }
+
+        file_put_contents($source, 'ok');
+        $file->moveTo($this->target);
+        $this->assertSame('ok', file_get_contents($this->target));
+    }
+
     public function testCleanupFailurePreservesOriginalExceptionAndAllowsRetry(): void
     {
         $source = $this->dir . '/later';

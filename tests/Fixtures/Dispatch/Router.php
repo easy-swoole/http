@@ -31,6 +31,8 @@ final class Router implements RouterInterface
             return $request->getAttribute('return');
         });
         $routes->get('/alias', 'index/hello.html');
+        $routes->get('/base-alias', '/base');
+        $routes->get('/router-alias', static fn () => '/router');
         $routes->get('/blank', '');
         $routes->get('/zero', '0');
         $routes->get('/function', 'time');

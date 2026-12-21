@@ -11,6 +11,7 @@ use EasySwoole\Http\Request;
 use EasySwoole\Http\Response;
 use EasySwoole\Http\Tests\Fixtures\Dispatch\OrderReport;
 use EasySwoole\Http\Tests\Fixtures\Dispatch\Router;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class DispatcherTest extends TestCase
@@ -180,9 +181,40 @@ final class DispatcherTest extends TestCase
         $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, maxDepth: 0, controllerDir: self::DIR));
         $this->assertSame('hello', (string) $this->runRequest($dispatcher, '/hello')->getBody());
         $this->assertSame(404, $this->runRequest($dispatcher, '/orderReport/detail')->getStatusCode());
-        $this->assertSame(404, $this->runRequest(new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: self::DIR)), '/router')->getStatusCode());
         $this->expectException(\InvalidArgumentException::class);
         new DispatcherConfig(maxDepth: -1);
+    }
+
+    public static function controllerDirectories(): iterable
+    {
+        yield 'Composer' => [''];
+        yield 'FileMap' => [self::DIR];
+    }
+
+    #[DataProvider('controllerDirectories')]
+    public function testLookupSkipsInvalidClassesButStopsAtFirstController(string $directory): void
+    {
+        $dispatcher = new Dispatcher(new DispatcherConfig(self::PREFIX, controllerDir: $directory));
+        foreach ([
+            '/base' => 'base-index',
+            '/base-alias' => 'base-index',
+            '/router' => 'router-action',
+            '/router-alias' => 'router-action',
+            '/hidden' => 'hidden-action',
+        ] as $path => $expected) {
+            $response = $this->runRequest($dispatcher, $path);
+            $this->assertSame(200, $response->getStatusCode(), $path);
+            $this->assertSame($expected, (string) $response->getBody(), $path);
+        }
+
+        // OrderReport is a valid controller without index(). Do not try Index::orderReport().
+        $response = $this->runRequest($dispatcher, '/orderReport');
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame('', (string) $response->getBody());
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('constructor failed');
+        $this->runRequest($dispatcher, '/broken');
     }
 
     public function testMissingRouterAndExceptionBoundaries(): void
