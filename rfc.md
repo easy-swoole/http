@@ -107,7 +107,7 @@
 
 ### 3.3 Host 与相对 URI
 
-- 构造 URI 时从原生头读取 `host`。字符串直接使用，数组通过 `$host[array_key_first($host)] ?? ''` 取第一个值。缺失或为空时 URI 的主机和方案留空、端口为 `null`，不借用 `server_port` 或 `127.0.0.1`。监听端口仍可从 server 参数取得。有 Host 时沿用现有 HTTP 方案，不猜测代理或 TLS 配置。
+- 构造 URI 时从原生头读取 `host`。字符串直接使用，数组通过 `$host[array_key_first($host)] ?? ''` 取第一个值。字段缺失、值为空或分离端口后主机为空串时，URI 的主机和方案留空、端口为 `null`，保留路径、查询串和原始 Host 头。仅在解析出的主机非空时设置 `http` 方案、主机和端口。不借用 `server_port` 或 `127.0.0.1`，不猜测代理或 TLS 配置。
 - `parseHost()` 仅在方括号 IPv6 的右括号之后或普通主机唯一的冒号处分离端口。空、非十进制或大于 65535 的端口返回 `null`。有效值转为整数，保留显式端口 0。无方括号且包含多个冒号时不猜端口。
 - 手动构造 `Message\Request` 或 `Message\ServerRequest` 时先保存传入的 URI 和 Header。仅当 `hasHeader('Host')` 为 `false` 且 URI 有主机时，按 URI 主机和端口补 Host。显式字段优先，保留其拼写和值。无参请求及原生缺少 Host 的请求仍无 Host。
 - `withUri()` 通过 `getHeader('Host')` 和 `withHeader('Host', ...)` 读写，沿用已有拼写，无需遍历字段。新 URI 无主机时不覆盖 Host。新 URI 有主机时，仅当 `preserveHost=true` 且原 Host 首项非空时保留原值，否则按新主机和端口更新。Message 已整理值列表，使用 `($this->getHeader('Host')[0] ?? '') !== ''` 判断，保留字符串 `'0'`。构造对外绝对地址时由业务提供真实来源。
@@ -142,6 +142,8 @@
 | 输入 | 预期 URI 或 Header |
 | --- | --- |
 | 无 Host，监听端口 9501，路径 `/items` | URI 为 `/items`，主机为空，端口为 `null` |
+| Host 为 `:8080`、`:` 或 `:abc`，请求目标为 `/items?q=1` | URI 和请求目标均为 `/items?q=1`，`getHeaderLine('Host')` 仍返回原值 |
+| Host 为 `0:80`，路径 `/items` | 主机为字符串 `'0'`，URI 为 `http://0:80/items` |
 | Host 为 `[::1]:8080`，路径 `/items` | 主机为 `[::1]`，端口为整数 `8080`，URI 为 `http://[::1]:8080/items` |
 | 已有 `host: old.example`，新 URI 为 `https://new.example:8443/x` | `preserveHost=true` 保留原头，传 `false` 得到 `host: new.example:8443`。两者的 URI 均更新 |
 | 手动构造 `new ServerRequest(uri: new Uri('https://example.com:8443/users'))` | 初始 `Host` 为 `example.com:8443` |

@@ -87,7 +87,9 @@ final class Request extends Message\ServerRequest
         }
         if ($host !== '') {
             [$host, $port] = $this->parseHost($host);
-            $uri->withScheme('http')->withHost($host)->withPort($port);
+            if ($host !== '') {
+                $uri->withScheme('http')->withHost($host)->withPort($port);
+            }
         }
         return $uri;
     }

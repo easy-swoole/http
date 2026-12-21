@@ -109,6 +109,7 @@ class RequestTest extends TestCase
             ['[::1]:', '[::1]', null],
             ['::1', '::1', null],
             ['example.com:0', 'example.com', 0],
+            ['0:80', '0', 80],
             ['', '', null],
         ] as [$header, $host, $port]) {
             $source->header = ['host' => $header];
@@ -121,6 +122,24 @@ class RequestTest extends TestCase
         $this->assertSame('', $uri->getHost());
         $this->assertSame('', $uri->getScheme());
         $this->assertNull($uri->getPort());
+    }
+
+    public function testEmptyParsedHostKeepsRelativeUriAndOriginalHeader(): void
+    {
+        $source = new FakeSwooleRequest();
+        $source->server['path_info'] = '/items';
+        $source->server['query_string'] = 'q=1';
+        foreach ([':8080', ':', ':abc'] as $header) {
+            $source->header = ['host' => $header];
+            $request = new Request($source);
+            $uri = $request->getUri();
+            $this->assertSame('', $uri->getScheme());
+            $this->assertSame('', $uri->getHost());
+            $this->assertNull($uri->getPort());
+            $this->assertSame('/items?q=1', (string) $uri);
+            $this->assertSame('/items?q=1', $request->getRequestTarget());
+            $this->assertSame($header, $request->getHeaderLine('Host'));
+        }
     }
 
     public function testMissingSwooleHeadersProduceEmptyHeaderCollection(): void
