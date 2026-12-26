@@ -16,7 +16,7 @@
 | Message 的 Header | 按名称忽略大小写匹配，维护字段拼写、值列表和顺序 | 保证字段名和值合法，校验外部输入，决定字段能否重复及其业务含义 |
 | Request | 包装已解析数据，独立持有路由参数，按需创建只读正文流和上传集合，检查一次性绑定 | 负责显式绑定流的可变性、资源管理和内容一致性，以及手动修改原生字段或 URI 的影响 |
 | UploadFile | 按需打开读取流，完整保存一次并在成功后关闭流，清理自行创建的中间文件 | 在请求有效期内保存，预建目录、选择独立目标、协调并发、按需设置文件权限，管理手动提供的源文件 |
-| Response | 约束输出模式，保证元数据先于正文，报告缓冲写入失败，最终提交至多一次 | 负责正文编码、状态码和媒体类型，先完成普通业务再提交响应，决定写入失败后如何修复正文或停止提交，处理业务异常与流式输出中断，协调手动输出和分离后的接管 |
+| Response | 约束输出模式，支持显式重置待提交的响应，保证元数据先于正文，报告缓冲写入失败，最终提交至多一次 | 负责正文编码、状态码和媒体类型，先完成普通业务再提交响应，决定写入失败后如何修复正文或停止提交，处理业务异常与流式输出中断，协调手动输出和分离后的接管 |
 | Dispatcher | 按配置初始化 FileMap 和 Router、匹配请求、传递路由参数、创建控制器 | 初始化前确定命名空间和是否配置目录，注册返回前完成配置，避免重入，运行期不修改共享配置 |
 | HEAD | 保留真实请求方法，沿用 FastRoute 匹配与普通响应提交 | 按资源决定处理策略，见第 5.5 节 |
 
@@ -32,7 +32,7 @@
 
 **错误报告。** 源码和测试禁止使用 PHP 错误抑制运算符 `@`。组件不修改错误报告级别或接管应用的错误处理器。测试应显式验证预期警告。
 
-**失败处理。** 组件报告本次操作的结果，原生异常直接传播。构造响应期间的本地写入失败不消耗提交机会。开始最终提交或向原生响应应用首块元数据后，按第 4.4 节维护提交与锁定状态，避免重复发送。原生调用成功不能证明客户端已完整接收。组件不探测断连、不自动重试、不补发错误响应。业务异常由调用方处理，组件不保存响应快照、不回滚或重建输出。
+**失败处理。** 组件报告本次操作的结果，原生异常直接传播。构造响应期间的本地写入失败不消耗提交机会。开始最终提交或向原生响应应用首块元数据后，按第 4.4 节维护提交与锁定状态，避免重复发送。原生调用成功不能证明客户端已完整接收。组件不探测断连、不自动重试、不补发错误响应。业务异常由调用方处理，组件不保存响应快照，也不自动回滚或重建输出。主动放弃待提交的响应见第 4.2 节。
 
 **边界示例。** `redirect('/login')` 和手动设置重定向状态及 `Location` 都不选择正文模式。再调用 `sendFile('report.pdf')` 时，组件按文件模式处理，不推断业务意图。互相冲突的响应语义由调用方避免。
 
@@ -259,7 +259,7 @@ public function getUploadedFile($name)
 
 ## 4. Response 输出与失败处理
 
-**普通响应先完成业务，再提交一次。** 先确定业务结果，再构造对应的响应。缓冲 `write()` 仅更新本地正文，`sendFile()` 检查并选择文件，`end()` 只结束业务写入。最终提交由 `__response()` 完成。若业务在构造响应前失败，异常处理器可以根据异常构造本次响应。
+**普通响应先完成业务，再提交一次。** 先确定业务结果，再构造对应的响应。缓冲 `write()` 仅更新本地正文，`sendFile()` 检查并选择文件，`end()` 只结束业务写入。最终提交由 `send()` 完成。若业务在构造响应前失败，异常处理器可以根据异常构造本次响应。
 
 **业务异常本身不会改变响应状态。** 业务最清楚异常发生时是否已经产生输出。组件无法从当前状态推断哪些内容可以丢弃，因此不自动构造 500 或重置输出模式。先写入再执行业务时，异常处理器仍面对同一个响应对象。已经写入的内容、选定的模式和提交进度继续有效。
 
@@ -269,7 +269,7 @@ public function getUploadedFile($name)
 | --- | --- | --- |
 | 订单更新失败 | 更新抛错，尚未构造成功响应，异常处理器设置 409 并写入错误信息 | 最终只提交一次 409 响应 |
 | 提前写入成功信息 | 默认缓冲先写 `success`，更新抛错，又写 `error` | 若提交，正文为 `successerror`。调用方应将成功写入移到更新完成后 |
-| 提交后继续执行 | 响应已提交，后续操作抛错，再次调用 `__response()` | 返回 `false`，不产生第二份响应 |
+| 提交后继续执行 | 响应已提交，后续操作抛错，再次调用 `send()` | 返回 `false`，不产生第二份响应 |
 | SSE 中途失败 | 已发送两条事件，获取第三条时抛错 | 已发事件不可撤回，组件不自动生成错误事件或改发 500 |
 
 ### 4.1 用显式调用选择模式
@@ -282,12 +282,12 @@ public function getUploadedFile($name)
 | `withBody($stream)` | 仅在未结束且处于初始或缓冲模式时允许绑定或替换。成功后选择缓冲，其他情形抛 `LogicException` |
 | `write($data)` | 先检查生命周期，再检查文件冲突。空串成功且不选模式、不提交头。`'0'` 是有效正文。非空写入走已选 Chunk，否则选择缓冲。未绑定流时追加字符串，已有流时按当前游标写入 |
 | `redirect()` | 允许修改元数据时设置状态码和 `Location`，保留当前输出模式和内容，不创建流、不立即结束响应 |
-| `enableChunk(): void` | 单向选择 Chunk，可写期间重复启用幂等。启用本身不提交元数据，不提供关闭或切换入口 |
+| `enableChunk(): void` | 选择 Chunk，可写期间重复启用幂等。启用本身不提交元数据，首块应用元数据前可以用 `reset()` 放弃整份响应 |
 | `sendFile($path)` | 仅未结束的初始模式允许选择整份文件。已选文件时再次调用直接抛 `LogicException`，同一路径也不例外，不检查新路径、不改变原选择。首次空路径抛 `InvalidArgumentException`，非可读普通文件抛 `RuntimeException`。检查失败仍为初始模式 |
 
-先检查生命周期，再判断模式。跨模式调用在切换前抛 `LogicException`。两种 Chunk 阶段属于同一输出模式，重复启用不会退回首块之前。`redirect()` 与 `setCookie()` 共用元数据可写判断，结束或首块锁定后按第 4.2 节返回 `false`。原生 [redirect()](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_response.cc#L1976-L1999) 会立即结束响应，组件不调用它。
+先检查生命周期，再判断模式。未重置时跨模式调用在切换前抛 `LogicException`。两种 Chunk 阶段属于同一输出模式，重复启用不会退回首块之前。`redirect()` 与 `setCookie()` 共用元数据可写判断，结束或首块锁定后按第 4.2 节返回 `false`。原生 [redirect()](https://github.com/swoole/swoole-src/blob/v6.3.2/ext-src/swoole_http_response.cc#L1976-L1999) 会立即结束响应，组件不调用它。
 
-**缓冲正文只保留一个来源。** 普通 JSON 响应通常只调用 `write()` 和 `__response()`，直接使用字符串可省去创建内存流、写流和再读回字符串的开销。`getInitializedBody() === null` 时以 `$buffer` 为准，不另设存储模式。首次 `getBody()` 将当前内容写入新的可写 `Message\Stream`，成功后清空 `$buffer`，后续只读写同一流。`withBody()` 成功绑定后直接丢弃旧缓冲，不把旧内容拼进新流。模式互斥仍由 `outputMode` 决定，不能从缓冲长度或流是否存在推断。
+**缓冲正文只保留一个来源。** 普通 JSON 响应通常只调用 `write()` 和 `send()`，直接使用字符串可省去创建内存流、写流和再读回字符串的开销。`getInitializedBody() === null` 时以 `$buffer` 为准，不另设存储模式。首次 `getBody()` 将当前内容写入新的可写 `Message\Stream`，成功后清空 `$buffer`，后续只读写同一流。`withBody()` 成功绑定后直接丢弃旧缓冲，不把旧内容拼进新流。模式互斥仍由 `outputMode` 决定，不能从缓冲长度或流是否存在推断。
 
 **只读流可作为完整响应正文。** 绑定和提交都不要求流可写。需要写入时可换成可写流。组件不预查 `isWritable()`，也不自动复制正文。需要回显请求原文时，可用 `$response->write((string) $request->getBody())`，避免共享请求流。
 
@@ -296,14 +296,14 @@ public function getUploadedFile($name)
 | 操作顺序 | 预期结果 |
 | --- | --- |
 | `getBody()` → `sendFile('a.pdf')` | 允许发送文件，单纯取流未选定缓冲模式 |
-| `write('A')` → `write('0')` → `__response()` | 直接发送 `A0`，不创建流。提交后首次 `getBody()` 仍可取得相同正文 |
+| `write('A')` → `write('0')` → `send()` | 直接发送 `A0`，不创建流。提交后首次 `getBody()` 仍可取得相同正文 |
 | `write('ABC')` → `getBody()` → `write('Z')` | 首次取流时游标为 3，最终为 `ABCZ` |
 | `write('ABC')` → `getBody()->rewind()` → `write('Z')` | 遵循当前游标，最终为 `ZBC` |
 | `write('ABC')` → `withBody(new Stream('Q'))` | 只提交 `Q`，不创建旧缓冲对应的流 |
-| `withBody(new StringStream('hello'))` → `__response()` | 提交 `hello`，无需写入流 |
+| `withBody(new StringStream('hello'))` → `send()` | 提交 `hello`，无需写入流 |
 | `withBody(new StringStream('hello'))` → `write('!')` | 传播 `RuntimeException`，流仍为 `hello`，生命周期保持 `STATUS_NOT_END`。捕获后可用 `withBody(new Stream('world'))` 替换并提交 `world` |
-| `withBody(new StringStream('hello'))` → `__response()` 成功 → `write('!')` | 已提交 `hello`，写入直接返回 `false`，不再访问流 |
-| `withBody(new StringStream('hello'))` → `withBody(new Stream(''))` → `write('world')` → `__response()` | 写入前主动替换流，只提交 `world` |
+| `withBody(new StringStream('hello'))` → `send()` 成功 → `write('!')` | 已提交 `hello`，写入直接返回 `false`，不再访问流 |
+| `withBody(new StringStream('hello'))` → `withBody(new Stream(''))` → `write('world')` → `send()` | 写入前主动替换流，只提交 `world` |
 | `withBody(new Stream('ABC'))` → `write('Z')` | 此 Stream 初始游标在 0，缓冲内容为 `ZBC`。需要追加时由调用者先定位到末尾 |
 | `withBody(new Stream('ABC'))` → `(string) $response->getBody()` → `write('Z')` | 当前 SplStream 读完后游标在末尾，得到 `ABCZ`。自定义流以其实际行为为准 |
 | `write('')` → `enableChunk()` → `write('0')` | 发送一个内容为 `0` 的有效块 |
@@ -321,7 +321,7 @@ public function getUploadedFile($name)
 | --- | --- |
 | `MODE_INITIAL` | 尚未选择输出方式 |
 | `MODE_BUFFERED` | 提交缓冲正文 |
-| `MODE_FILE` | 已选定唯一文件，不允许再次选择 |
+| `MODE_FILE` | 已选定唯一文件，未重置时不允许再次选择 |
 | `MODE_CHUNK` | 已启用分块，尚未应用元数据 |
 | `MODE_CHUNK_STARTED` | 首块元数据已应用，后续只写正文。即使原生首块写入失败也保持此模式 |
 
@@ -337,6 +337,20 @@ public function getUploadedFile($name)
 - `end()` 仅将 0 推进到 1，重复调用不改变状态。结束后 `write()`、`redirect()`、`setCookie()` 返回 `false`，`withBody()`、`sendFile()`、`enableChunk()` 抛 `LogicException`。此时 `detach()` 返回 `null`。
 - 已进入 `MODE_CHUNK_STARTED` 时，`redirect()`、`setCookie()` 也返回 `false`。业务应在结束或首块锁定前确定元数据。组件不重写所有继承的消息修改方法来冻结对象。逻辑结束后擅自修改仍可能影响待提交内容，已应用的元数据则不会重发。
 - 原生响应引用使用 `?SwooleResponse`，保留 `getSwooleResponse()`。
+
+**显式放弃待提交的响应。** `reset(): bool` 只在 `STATUS_NOT_END` 且首块元数据尚未应用时允许执行。成功后仍是同一对象、同一原生绑定，调用方持有的其他响应引用也能看到新状态。此操作不访问原生对象、不读取旧正文、不发送数据。无原生绑定时也可调用。
+
+- 成功返回 `true`。恢复 `200 OK`、协议版本 `1.1` 和默认 `Server: EasySwoole`。清除所有旧 Header（包括 Cookie、CORS 和文件相关字段）、缓冲和文件选择，解除对旧流的引用，不主动关闭外部持有的流。输出模式回到 `MODE_INITIAL`，可重新选择正文来源。需要的业务字段由调用方重新设置。
+- 拒绝返回 `false`，不改变任何属性。拒绝重置不会取消待提交的内容，也不会代替调用方执行 `end()` 或 `send()`。不要在未检查结果时追加替代正文。
+
+| 操作 | 结果 |
+| --- | --- |
+| `write('A')` → `reset()` → `enableChunk()` | 丢弃 `A`，进入尚未发送的分块模式 |
+| `sendFile('a.pdf')` → `reset()` → `sendFile('b.pdf')` | 假设文件均可读，最终仅选择 `b.pdf` |
+| `enableChunk()` → `write('')` → `reset()` | 没有应用元数据，重置成功 |
+| `sendFile('a.pdf')` → `end()` → `reset()` | 重置被拒绝，正常 `send()` 仍按原状态处理 `a.pdf` |
+| 首块元数据已应用 → `reset()` | 即使原生首块写入失败也拒绝重置，`send()` 只负责结束分块 |
+| 已消耗提交机会或已移交 → `reset()` | 返回 `false`，不能重新取得提交机会 |
 
 **无原生响应。** `new Response()` 可构造和序列化缓冲消息。`sendFile()` 仍检查路径并记录选择，`enableChunk()` 仅选择模式。实际提交、首次有效 Chunk 写入和实际分离都通过同一个私有方法取得原生引用。缺失时抛 `LogicException`，不记为 I/O 失败，不改变生命周期。无需访问原生对象的短路规则优先。
 
@@ -372,7 +386,9 @@ $response->end();
 
 ### 4.4 提交、分离与失败
 
-**最终提交顺序。** `__response()` 对 `STATUS_REAL_END` 和 `STATUS_RESPONSE_DETACH` 直接返回 `false`。其余情况先取得原生引用，随即进入 `STATUS_REAL_END`，再按模式准备正文并应用元数据。后续失败不恢复提交机会。
+**提交结果。** `send(): bool` 只报告本次最终提交。`true` 表示原生收尾调用成功，不能证明客户端已收到全部数据。`false` 表示原生操作返回失败，或当前响应已失去提交资格。组件不缓存上一次的结果，不预查原生 `isWritable()`，也不识别调用方绕过组件执行的原生操作。正文准备或原生调用抛出的异常原样传播。
+
+**最终提交顺序。** `send()` 对 `STATUS_REAL_END` 和 `STATUS_RESPONSE_DETACH` 直接返回 `false`。其余情况先取得原生引用，随即进入 `STATUS_REAL_END`，再按模式准备正文并应用元数据。后续失败不恢复提交机会。
 
 | 阶段 | 处理方式 |
 | --- | --- |
@@ -385,7 +401,7 @@ $response->end();
 
 **缓冲写入失败后的处理。** 流可能已经写入部分数据。调用方捕获异常后，可以修复原流、用 `withBody()` 替换正文或放弃提交。若异常处理器正常返回，服务入口仍可能提交当前正文。组件不会自动丢弃或校验残留内容。
 
-**分块写入与最终提交相互独立。** 元数据锁定后，即使原生 `write()` 返回 `false` 或抛错，也无法据此判断实际发送进度。调用方决定是否继续生产数据。后续显式写入或最终提交仍走正常流程，不重放元数据。`__response()` 的返回值不汇总历次写入结果。
+**分块写入与最终提交相互独立。** 元数据锁定后，即使原生 `write()` 返回 `false` 或抛错，也无法据此判断实际发送进度。调用方决定是否继续生产数据。后续显式写入或最终提交仍走正常流程，不重放元数据。`send()` 的返回值不汇总历次写入结果。
 
 **自定义流的边界。** [PSR-7 StreamInterface](https://www.php-fig.org/psr/psr-7/) 约定 `__toString()` 不抛错。空字符串是有效结果。违反约定的实现如果抛错，直接传播。
 
@@ -397,13 +413,13 @@ $response->end();
 
 | 场景 | 样例输入 | 预期结果 |
 | --- | --- | --- |
-| 无原生对象 | `new Response()` 写入 `A` 后直接调用 `__response()` | 抛 `LogicException`，未读取正文或消耗提交机会，仍可写入 `B` 并序列化 `AB` |
+| 无原生对象 | `new Response()` 写入 `A` 后直接调用 `send()` | 抛 `LogicException`，未读取正文或消耗提交机会，仍可写入 `B` 并序列化 `AB` |
 | 首次选择下载失败 | `sendFile()` 时文件不存在 | 当场抛 `RuntimeException`，未选择文件模式、未应用元数据，业务可捕获并设置 404 |
 | 缓冲短写 | 自定义流只写入 `AB`，对 `write('ABC')` 返回 2 | 抛 `RuntimeException`。捕获后直接提交可能发送 `AB`。先用 `withBody(new Stream('ABC'))` 替换再提交则发送 `ABC` |
 | 首次取流短写 | `write('ABC')` 后首次 `getBody()` 向新流只写入 2 字节 | 抛 `RuntimeException`，不绑定残缺的新流，原缓冲仍为 `ABC` |
 | 首块元数据失败 | 原生状态设置成功，设置 Header 返回 `false` | 进入 `STATUS_REAL_END`，本次写入返回 `false`，未调用原生 `write()`。再次写入或提交均返回 `false`，不重放状态 |
 | 首块正文失败 | 元数据应用成功，原生 `write('A')` 返回 `false` | 本次返回 `false`，元数据已锁定。若业务继续写 `B`，只调用原生 `write('B')` |
-| 分块中途失败 | 第二块返回 `false`，业务停止生产数据，随后调用 `__response()` | 正常调用一次原生 `end()`。若返回 `true`，仅表示本次结束调用成功 |
+| 分块中途失败 | 第二块返回 `false`，业务停止生产数据，随后调用 `send()` | 正常调用一次原生 `end()`。若返回 `true`，仅表示本次结束调用成功 |
 | 下载发送失败 | 文件选定后被删除，原生 `sendfile()` 返回 `false` | 提交返回 `false`，不再调用 `end()` 或重试下载 |
 | 分离成功 | 缓冲 `hello` 后 `detach()` 返回 fd 42 | 原响应不再提交，接管方创建的新响应没有 `hello` |
 | 接管失败 | 已成功分离，原生 `create($fd)` 返回 `false` | `createFromFd()` 抛 `RuntimeException`，不创建空响应，旧对象仍保持分离 |
@@ -942,9 +958,10 @@ Set-Cookie: b=2
 | 源文件生命周期 | 释放 UploadFile 不主动关闭外部仍持有的流，移动成功后立即关闭。调用方提前关闭或分离源流后再保存，组件只清理已创建的中间文件，传播原异常，不重开源流。组件不删除源文件。Swoole 释放原生 Request 时清理登记的临时路径，持久化目标保持完整。手动提供的源路径由调用方清理 |
 | 业务与响应 | 普通响应只提交一次。状态码属性保存整数，默认短语、正文判断及提交共用同一个值。`withStatus(202, 'Queued')` 在 HTTP/1.1 下提交 `202 Queued`。业务异常不自动清空正文、重置元数据或触发第二次提交。流式输出中断不自动构造错误响应 |
 | 响应缓冲 | 普通写入、仅导出头和提交均不创建流。首次取流保留完整正文并定位到末尾，后续遵从流游标。显式换流替换已有字符串。只读流可直接提交。提交前写入只读流或发生短写均抛错，保留缓冲模式和提交机会。捕获后替换正文可只提交新内容。提交后写入直接返回 `false`，仍能导出正文 |
-| 输出 | `write()` 不识别业务格式。正文模式互斥，重定向只修改元数据。文件仅允许成功选择一次，再选抛 `LogicException`。首次路径检查失败可修正后再选。缺少原生对象时不读取正文或消耗提交机会。加密在写入前完成，逻辑结束后禁止换流和分离。分离不转交未提交内容，接管失败不恢复旧响应 |
+| 输出 | `write()` 不识别业务格式。正文模式互斥，重定向只修改元数据。同一份响应未重置时文件仅允许成功选择一次，再选抛 `LogicException`。首次路径检查失败可修正后再选。缺少原生对象时不读取正文或消耗提交机会。加密在写入前完成，逻辑结束后禁止换流和分离。分离不转交未提交内容，接管失败不恢复旧响应 |
+| 重置与提交 | 在无原生绑定、初始、普通缓冲、已绑定流、文件和未开始分块时验证 `reset()`。重置前后对象及原生绑定不变，旧流不读取、不主动关闭，旧状态和字段均清除。逻辑结束、首块锁定、已提交或已移交时重置失败，原状态完整保留。`send()` 失败或抛错后不再提交，未绑定原生对象的前置错误除外。重复提交及移交后调用返回 `false`，无额外原生操作 |
 | 分离接管 | 分开验证创建失败与创建成功后发送失败。原生 `create()` 返回 `false` 时组件抛 `RuntimeException`，原生创建成功后 `end()` 返回 `false` 时提交结果为 `false`。触发条件见第 8 节 |
-| Chunk | 单向启用，首次有效块应用元数据失败进入 `STATUS_REAL_END`，不写正文，禁止再次提交。应用成功即锁定。原生写入失败不重放，后续写入仍可调用，最终提交独立返回结果。首块前 204、205、304 下写非空数据抛 `LogicException`，不锁定元数据 |
+| Chunk | 首块锁定前可整份重置，首次有效块应用元数据失败进入 `STATUS_REAL_END`，不写正文，禁止再次提交。应用成功即锁定。原生写入失败不重放，后续写入仍可调用，最终提交独立返回结果。首块前 204、205、304 下写非空数据抛 `LogicException`，不锁定元数据 |
 | HTTP 报文 | 组件按状态码抑制 204、205、304 正文。第 5.5 节示例中，已授权和未授权的 HEAD 请求都不执行 GET Action，均无正文。按业务约定正确处理后，同一连接的下一条响应可独立解析 |
 | 统一初始化 | 主动初始化与自动分发并发进入同一实例时只初始化一次，未配置目录时不扫描。Router 挂起时等待者看不到半成品。无关操作被取消后仍可成功注册。Router 主动抛出异常时不发布初始化结果。扫描或注册失败后下一次独立调用可重试，取消等待者不影响其他请求。无 Router 时同样复用已建索引 |
 | 路由匹配 | 每个 Request 只分发一次。初始化失败直接传播，后续独立请求可重试，成功后复用。无 Router 按未命中处理。组件保留编译后的匹配器，不保留注册期 Collector。命中后先将路由参数交给 Request，路由回调及其选中的控制器读取相同的值。无参数时返回空数组，独立请求之间互不影响。默认关闭 `pathInfoMode`，保留末段点号和 `index`。两种模式在 FastRoute 中可匹配不同路径，空路径均匹配 `/` |
@@ -1067,6 +1084,7 @@ class Message implements MessageInterface
     withBody(StreamInterface $body)
     protected createBody(): StreamInterface
     protected getInitializedBody(): ?StreamInterface
+    protected resetMessage(): void
 
 class Request extends Message implements RequestInterface
     __construct($method = 'GET', ?UriInterface $uri = null, ?array $headers = null,
@@ -1139,6 +1157,8 @@ class Status
     CODE_* 常量与状态短语表
     static getReasonPhrase($statusCode): ?string
 ```
+
+`resetMessage()` 只清空 `$headers` 和 `$headerNames`，将 `$body` 设为 `null`、`$protocolVersion` 恢复为 `'1.1'`。该内部方法不触发正文工厂。具体 Response 通过 `withStatus(200)` 恢复状态码和短语，`Message\Response` 无需重写此方法。
 
 `Message` 构造时逐项调用 `storeHeader((string) $name, $value, true)`。`withHeader()` 和 `withAddedHeader()` 分别传入 `false` 和 `true`。值列表只在 `storeHeader()` 内整理一次，名称匹配与追加规则见第 6.2 节。
 
@@ -1435,12 +1455,13 @@ final class Response extends Message\Response
     detach(): ?int
     static createFromFd(int $fd): Response
 
-    @internal __response(): bool
+    reset(): bool
+    send(): bool
 
     protected createBody(): StreamInterface
     private requireNative(): SwooleResponse
     private assertMode(int $mode): void
-    private canSetHeaders(): bool
+    private canModifyMetadata(): bool
     private statusAllowsBody(): bool
     private writeBuffer(string $data): bool
     private writeStream(StreamInterface $body, string $data): void
@@ -1453,16 +1474,17 @@ final class Response extends Message\Response
 | 入口 | 调用关系 |
 | --- | --- |
 | `__construct()` | 初始化父消息，保存原生响应引用，追加默认 `Server: EasySwoole` |
+| `reset()` | 先检查 `canModifyMetadata()`，拒绝时直接返回 `false`。通过后调用 `resetMessage()`、`withStatus(200)` 和 `withAddedHeader('Server', 'EasySwoole')`，清空 `$buffer`、移除 `$sendFile`、恢复 `MODE_INITIAL`。保留 `$lifecycle` 和原生绑定 |
 | `write(string $str)` | 检查结束状态和文件冲突，跳过空串。两个 Chunk 阶段调用 `writeChunk()`，初始或缓冲模式调用 `writeBuffer()` |
 | `withBody()` | 通过生命周期和 `assertMode(MODE_BUFFERED)` 检查后调用 `parent::withBody($body)`，无需检查流的可写性。绑定成功才清空 `$buffer` 并进入 `MODE_BUFFERED`，返回当前对象 |
 | `enableChunk()` | `assertMode()` 检查模式兼容性，两个 Chunk 阶段视为同一模式 |
 | `createBody()` | 仅在没有绑定流且首次取流时调用。由父类 `getBody()` 保存成功返回的流，创建本身不改变输出模式 |
 | `sendFile()` | 检查生命周期后，`assertMode(MODE_FILE)` 仅接受 `MODE_INITIAL`。路径检查通过后才记录路径并进入 `MODE_FILE`。直接复用现有模式，不增加计数器 |
-| `redirect()`、`setCookie()` | 先通过 `canSetHeaders()` 判断是否还可设置元数据 |
+| `redirect()`、`setCookie()` | 先通过 `canModifyMetadata()` 判断是否还可设置元数据 |
 | `applyHeaders()` | 先提交状态码与原因短语，再按第 4.3 节应用 Header。任一步失败即停止 |
 | 首次有效 Chunk | `requireNative()` → `applyHeaders()` → 设置 `MODE_CHUNK_STARTED` → 原生 `write()`。后续块不再提交元数据 |
-| `__response()` | 取得原生引用后消耗提交机会。按第 4.4 节选择原生 `end()`、`end($content)` 或 `sendfile()`。已开始的 Chunk 跳过 `applyHeaders()` |
-| `detach()` | 仅在未结束且首块元数据尚未应用时调用 `requireNative()` 并尝试分离，成功后移交 |
+| `send()` | 取得原生引用后消耗提交机会。按第 4.4 节选择原生 `end()`、`end($content)` 或 `sendfile()`。已开始的 Chunk 跳过 `applyHeaders()` |
+| `detach()` | 通过 `canModifyMetadata()` 检查后调用 `requireNative()` 并尝试分离，成功后移交 |
 
 **普通缓冲。** `write()` 已完成生命周期、空串和输出模式检查。`writeBuffer()` 向已绑定的流写入数据，`createBody()` 将已有字符串迁移到新建的 `php://memory` 流。两者共用 `writeStream()` 检查写入字节数，短写时抛出异常，不自动重试。只有迁移完整成功才清空 `$buffer` 并返回新流，游标位于末尾。
 
@@ -1520,7 +1542,7 @@ private function applyHeaders(SwooleResponse $native): bool
 `setCookie()` 的方法体如下。原生编码器只在本次调用中存在。
 
 ```php
-if (!$this->canSetHeaders()) {
+if (!$this->canModifyMetadata()) {
     return false;
 }
 $line = (new \Swoole\Http\Cookie())
@@ -2100,7 +2122,7 @@ $server->on('request', static function (
         $request = new Request($incoming);
         $response = new Response($outgoing);
         $dispatcher->dispatch($request, $response);
-        $accepted = $response->__response();
+        $accepted = $response->send();
         if (!$accepted) {
             error_log('HTTP response commit returned false');
         }
@@ -2111,13 +2133,13 @@ $server->on('request', static function (
 $server->start();
 ```
 
-只有 `dispatch()` 正常返回（包括业务处理器已处理异常）才执行一次提交。自动初始化错误、处理器继续抛出的异常、提交异常都由服务入口记录。此处仅示范记录，不保证这些路径返回 500。实际服务按自身策略处理连接和告警。提交返回 `false` 时也不重试。业务控制器无需调用 `__response()`，入口不在 `finally` 中强制提交，因为异常发生时可能已经发送部分数据。
+只有 `dispatch()` 正常返回（包括业务处理器已处理异常）才执行一次提交。自动初始化错误、处理器继续抛出的异常、提交异常都由服务入口记录。此处仅示范记录，不保证这些路径返回 500。实际服务按自身策略处理连接和告警。提交返回 `false` 时也不重试。业务控制器无需调用 `send()`，入口不在 `finally` 中强制提交，因为异常发生时可能已经发送部分数据。
 
 #### 9.8.7 请求与预期结果
 
 **reload 对照场景。** 使用支持 Worker 重载的服务模式，先请求未注册的 `GET /recent-orders`，全局模式下返回 404。在业务 Router 的 `initialize()` 内新增 `$routes->get('/recent-orders', '/order/export');`。执行 Worker reload，满足第 5.2 节的加载条件且旧 Worker 退出后，GET 返回 CSV。两次请求使用相同的路径解析模式。
 
-完成 4.x 实现后可在示例项目根目录执行 `php server.php`，再从另一个终端发起请求。以下假设本地存在 `report.pdf`。
+在示例项目根目录执行 `php server.php`，再从另一个终端发起请求。以下假设本地存在 `report.pdf`。
 
 ```sh
 base=http://127.0.0.1:9501
@@ -2206,7 +2228,7 @@ $lines = $response->getHeader('Set-Cookie');
 // counter=0; path=/
 ```
 
-如需在第 9.8.6 节的服务入口采集审计信息，在文件顶部导入 `EasySwoole\Http\Utility`，在 `try` 内已有的 `$accepted = $response->__response();` 之后插入以下记录代码，不再调用提交方法。示例展示正常返回路径，日志系统自行决定脱敏、存储和异常处理。
+如需在第 9.8.6 节的服务入口采集审计信息，在文件顶部导入 `EasySwoole\Http\Utility`，在 `try` 内已有的 `$accepted = $response->send();` 之后插入以下记录代码，不再调用提交方法。示例展示正常返回路径，日志系统自行决定脱敏、存储和异常处理。
 
 ```php
 $serverParams = $request->getServerParams();
@@ -2332,3 +2354,19 @@ final class Invoice extends Controller
 | `detail()` 与 `afterAction()` 先后抛出 A 和 B | 基类分别调用 `onException()`，默认向外传播 B，A 保留在异常链中 |
 
 以上路径都不调用 `parent::__executeAction()`。Dispatcher 仅做临时反射检查，Invoice 不触发默认 `ActionCache` 或 `ReflectionCache` 写入。前置处理拒绝、参数缺失或 Action 抛错时，仍由基类负责一次收尾。
+
+#### 9.8.11 放弃尚未提交的下载
+
+订单报表原计划直接下载，业务决定改为返回异步任务编号。以下代码放在控制器方法中，假设 `$path` 是可读文件，`$jobId` 为已创建的任务编号或 `null`。实际业务能提前确定结果时，直接构造所需响应即可。
+
+```php
+$response = $this->response();
+$response->withHeader('Content-Disposition', 'attachment; filename="orders.csv"');
+$response->sendFile($path);
+
+if ($jobId !== null && $response->reset()) {
+    $this->writeJson(202, ['jobId' => $jobId], 'accepted');
+}
+```
+
+`$jobId` 为 `null` 时保留下载。重置成功时，服务入口调用一次 `send()`，只发送 202 和 JSON，不带原下载头。若先前已经逻辑结束，重置被拒绝，原文件仍待提交。只有允许保留原响应时才能采用这种处理方式。

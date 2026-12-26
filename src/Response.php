@@ -53,6 +53,22 @@ final class Response extends Message\Response
         throw new \LogicException('Conflicting response output mode');
     }
 
+    /** 放弃尚未提交的响应，保留原生绑定。拒绝重置时不改变任何状态。 */
+    public function reset(): bool
+    {
+        if (!$this->canModifyMetadata()) {
+            return false;
+        }
+
+        $this->resetMessage();
+        $this->withStatus(200);
+        $this->withAddedHeader('Server', 'EasySwoole');
+        $this->buffer = '';
+        $this->sendFile = null;
+        $this->outputMode = self::MODE_INITIAL;
+        return true;
+    }
+
     public function withBody(StreamInterface $body)
     {
         $this->assertMode(self::MODE_BUFFERED);
@@ -161,14 +177,14 @@ final class Response extends Message\Response
         return $this->sendFile;
     }
 
-    private function canSetHeaders(): bool
+    private function canModifyMetadata(): bool
     {
         return $this->lifecycle === self::STATUS_NOT_END && $this->outputMode !== self::MODE_CHUNK_STARTED;
     }
 
     public function redirect($url, $status = Status::CODE_MOVED_TEMPORARILY): bool
     {
-        if (!$this->canSetHeaders()) {
+        if (!$this->canModifyMetadata()) {
             return false;
         }
         $this->withStatus($status)->withHeader('Location', $url);
@@ -185,7 +201,7 @@ final class Response extends Message\Response
         bool $httponly = false,
         string $samesite = ''
     ): bool {
-        if (!$this->canSetHeaders()) {
+        if (!$this->canModifyMetadata()) {
             return false;
         }
         $line = (new \Swoole\Http\Cookie())
@@ -213,7 +229,7 @@ final class Response extends Message\Response
 
     public function detach(): ?int
     {
-        if (!$this->canSetHeaders()) {
+        if (!$this->canModifyMetadata()) {
             return null;
         }
         $native = $this->requireNative();
@@ -254,8 +270,8 @@ final class Response extends Message\Response
         return true;
     }
 
-    /** @internal Commit at most once, including when preparation or native I/O fails. */
-    public function __response(): bool
+    /** 最多提交一次。返回值只表示本次提交结果，不汇总此前的分块写入。 */
+    public function send(): bool
     {
         if ($this->lifecycle >= self::STATUS_REAL_END) {
             return false;

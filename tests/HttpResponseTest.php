@@ -7,18 +7,112 @@ use EasySwoole\Http\Message\Stream;
 use EasySwoole\Http\Request;
 use EasySwoole\Http\Response;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\StreamInterface;
 
 class HttpResponseTest extends TestCase
 {
+    public function testResetDiscardsFileAndMetadataBeforeSendingNewBody(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $alias = $response;
+        $response->withProtocolVersion('2.0')->withStatus(206, 'Partial')
+            ->withoutHeader('Server')
+            ->withHeader('Content-Disposition', 'attachment; filename="old.txt"')
+            ->withHeader('Content-Length', '99')
+            ->withHeader('Content-Encoding', 'gzip')
+            ->withHeader('Access-Control-Allow-Origin', '*');
+        $response->setCookie('sid', 'old');
+        $response->sendFile(__FILE__);
+
+        $this->assertTrue($response->reset());
+        $this->assertSame([], $native->calls);
+        $this->assertSame($native, $alias->getSwooleResponse());
+        $this->assertNull($alias->getSendFile());
+        $this->assertSame(200, $alias->getStatusCode());
+        $this->assertSame('OK', $alias->getReasonPhrase());
+        $this->assertSame('1.1', $alias->getProtocolVersion());
+        $this->assertSame(['Server' => ['EasySwoole']], $alias->getHeaders());
+
+        $alias->withStatus(409)->write('changed');
+        $this->assertTrue($response->send());
+        $this->assertSame([], $native->sentFiles);
+        $this->assertSame([['Server', 'EasySwoole']], $native->headers);
+        $this->assertSame(409, $native->statusCode);
+        $this->assertSame(['changed'], $native->endedContents);
+    }
+
+    public function testResetDropsBufferAndUnstartedChunkWithoutSendingAnything(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->write('discard');
+        $this->assertTrue($response->reset());
+        $response->enableChunk();
+        $response->write('');
+        $this->assertTrue($response->reset());
+        $this->assertFalse($response->isChunk());
+        $this->assertSame([], $native->calls);
+
+        $response->write('new');
+        $this->assertTrue($response->send());
+        $this->assertSame(['new'], $native->endedContents);
+    }
+
+    public function testResetWithoutNativeReleasesBodyWithoutReadingOrClosingIt(): void
+    {
+        $response = new Response();
+        $body = $this->createMock(StreamInterface::class);
+        $body->expects($this->never())->method('__toString');
+        $body->expects($this->never())->method('close');
+        $body->expects($this->never())->method('detach');
+        $response->withBody($body);
+
+        $this->assertTrue($response->reset());
+        $this->assertTrue($response->reset());
+        $response->write('new');
+        $this->assertSame('new', (string) $response->getBody());
+    }
+
+    public function testResetAllowsAnotherFileSelection(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->sendFile(__FILE__);
+        $this->assertTrue($response->reset());
+        $file = __DIR__ . '/MessageTest.php';
+        $response->sendFile($file);
+        $this->assertTrue($response->send());
+        $this->assertSame([$file], $native->sentFiles);
+    }
+
+    public function testLogicalEndKeepsTheSelectedFileAndHeadersWhenResetIsRejected(): void
+    {
+        $native = new FakeSwooleResponse();
+        $response = new Response($native);
+        $response->withHeader('X-Order', '42');
+        $response->sendFile(__FILE__);
+        $response->end();
+
+        $this->assertFalse($response->reset());
+        $this->assertSame(Response::STATUS_LOGICAL_END, $response->isEndResponse());
+        $this->assertSame(__FILE__, $response->getSendFile());
+        $this->assertSame('42', $response->getHeaderLine('x-order'));
+        $this->assertSame([], $native->calls);
+        $this->assertTrue($response->send());
+        $this->assertSame([__FILE__], $native->sentFiles);
+    }
+
     public function testResponseIsSubmittedOnlyOnce(): void
     {
         $swooleResponse = new FakeSwooleResponse();
         $response = new Response($swooleResponse);
 
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $response->end();
         $this->assertSame(Response::STATUS_REAL_END, $response->isEndResponse());
-        $this->assertFalse($response->__response());
+        $this->assertFalse($response->reset());
+        $this->assertFalse($response->send());
         $this->assertSame(1, $swooleResponse->endCalls);
     }
 
@@ -31,8 +125,9 @@ class HttpResponseTest extends TestCase
         $this->assertSame(42, $response->detach());
         $response->end();
         $this->assertSame(Response::STATUS_RESPONSE_DETACH, $response->isEndResponse());
+        $this->assertFalse($response->reset());
         $this->assertNull($response->detach());
-        $this->assertFalse($response->__response());
+        $this->assertFalse($response->send());
         $this->assertSame(0, $native->endCalls);
     }
 
@@ -45,7 +140,7 @@ class HttpResponseTest extends TestCase
 
         $this->assertNull($response->detach());
         $this->assertSame(Response::STATUS_NOT_END, $response->isEndResponse());
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
     }
 
     public function testFailedSubmissionIsReportedAndNeverRetried(): void
@@ -57,9 +152,10 @@ class HttpResponseTest extends TestCase
             if ($operation === 'sendfile') {
                 $response->sendFile(__FILE__);
             }
-            $this->assertFalse($response->__response(), $operation);
+            $this->assertFalse($response->send(), $operation);
             $this->assertSame(Response::STATUS_REAL_END, $response->isEndResponse());
-            $this->assertFalse($response->__response());
+            $this->assertFalse($response->reset());
+            $this->assertFalse($response->send());
             $this->assertSame(1, array_count_values($native->calls)[$operation]);
         }
     }
@@ -102,7 +198,7 @@ class HttpResponseTest extends TestCase
         $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
         $response->write('B');
         $this->assertSame([], $native->calls);
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['AB'], $native->endedContents);
     }
 
@@ -118,7 +214,7 @@ class HttpResponseTest extends TestCase
         $this->assertTrue($response->redirect('/late'));
         $this->assertSame(__FILE__, $response->getSendFile());
         $this->assertOutputConflict(fn() => $response->withBody(new Stream('data')));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame([__FILE__], $native->sentFiles);
     }
 
@@ -134,10 +230,10 @@ class HttpResponseTest extends TestCase
         $response->end();
         $this->assertOutputConflict(fn() => $response->sendFile(__FILE__));
         $this->assertOutputConflict(fn() => $response->enableChunk());
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
     }
 
-    public function testChunkModeIsPermanentButEmptyWritesDoNotCommitHeaders(): void
+    public function testChunkModeRejectsMixingButEmptyWritesDoNotCommitHeaders(): void
     {
         $native = new FakeSwooleResponse();
         $response = new Response($native);
@@ -152,13 +248,16 @@ class HttpResponseTest extends TestCase
         $response->withStatus(201);
         $this->assertTrue($response->setCookie('first', 'yes'));
         $this->assertTrue($response->write('0'));
+        $this->assertFalse($response->reset());
+        $this->assertTrue($response->isChunk());
+        $this->assertSame(201, $response->getStatusCode());
         $this->assertOutputConflict(fn() => $response->withBody(new Stream()));
         $this->assertFalse($response->redirect('/late'));
         $this->assertFalse($response->setCookie('late'));
         $this->assertTrue($response->write('B'));
         $this->assertSame(['0', 'B'], $native->writtenContents);
         $this->assertSame(201, $native->statusCode);
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame([null], $native->endedContents);
     }
 
@@ -169,7 +268,7 @@ class HttpResponseTest extends TestCase
         $response->withBody(new Stream('existing'));
         $this->assertOutputConflict(fn() => $response->enableChunk());
         $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['existing'], $native->endedContents);
 
         $native = new FakeSwooleResponse();
@@ -180,7 +279,7 @@ class HttpResponseTest extends TestCase
         $body->write('unexpected');
         $this->assertTrue($response->write('second'));
         $this->assertOutputConflict(fn () => $response->withBody(new Stream()));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['first', 'second'], $native->writtenContents);
         $this->assertSame([null], $native->endedContents);
     }
@@ -189,13 +288,13 @@ class HttpResponseTest extends TestCase
     {
         $native = new FakeSwooleResponse();
         $response = new Response($native);
-        $body = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+        $body = $this->createMock(StreamInterface::class);
         $body->method('getSize')->willReturn(null);
         $body->expects($this->once())->method('__toString')->willReturn('payload');
         $response->withBody($body);
         $this->assertOutputConflict(fn() => $response->enableChunk());
         $this->assertOutputConflict(fn() => $response->sendFile('ignored'));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['payload'], $native->endedContents);
     }
 
@@ -211,7 +310,7 @@ class HttpResponseTest extends TestCase
                 $response->write('data');
             }
             $this->assertNull($getInitializedBody->invoke($response), $mode);
-            $this->assertTrue($response->__response());
+            $this->assertTrue($response->send());
             $this->assertNull($getInitializedBody->invoke($response), $mode);
         }
     }
@@ -225,7 +324,7 @@ class HttpResponseTest extends TestCase
             $response->setCookie('test');
             $response->enableChunk();
             $this->assertFalse($response->write('data'));
-            $this->assertFalse($response->__response());
+            $this->assertFalse($response->send());
             $this->assertSame([], $native->writtenContents);
             $this->assertSame(1, array_count_values($native->calls)[$operation]);
         }
@@ -258,7 +357,7 @@ class HttpResponseTest extends TestCase
         $this->assertSame(strlen($prefix . '0'), $body->tell());
         $this->assertSame($body, $response->getBody());
         $response->write('c');
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame([$prefix . '0c'], $native->endedContents);
         unset($response);
         $this->assertSame($prefix . '0c', (string) $body);
@@ -272,7 +371,7 @@ class HttpResponseTest extends TestCase
         $response->setCookie('session', 'abc');
         $response->write('body');
 
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(201, $swooleResponse->statusCode);
         $this->assertContains(['X-Test', 'yes'], $swooleResponse->headers);
         $this->assertContains(['Server', 'EasySwoole'], $swooleResponse->headers);
@@ -290,7 +389,7 @@ class HttpResponseTest extends TestCase
 
         $this->assertSame(Response::STATUS_LOGICAL_END, $response->isEndResponse());
         $this->assertFalse($response->write('after'));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['before'], $swooleResponse->endedContents);
     }
 
@@ -311,7 +410,7 @@ class HttpResponseTest extends TestCase
         $response = new Response($swooleResponse);
         $response->sendFile(__FILE__);
 
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame([__FILE__], $swooleResponse->sentFiles);
         $this->assertSame(0, $swooleResponse->endCalls);
     }
@@ -325,7 +424,7 @@ class HttpResponseTest extends TestCase
         $response->setCookie('session', 'abc');
         $response->write('one');
         $response->write('two');
-        $response->__response();
+        $response->send();
 
         $this->assertSame(['status', 'header', 'header', 'header', 'write', 'write', 'end'], $swooleResponse->calls);
         $this->assertSame(201, $swooleResponse->statusCode);
@@ -348,7 +447,7 @@ class HttpResponseTest extends TestCase
         $response->withHeader('123', ['0', '']);
         $audit = \EasySwoole\Http\Utility::toString($response, false);
         $this->assertSame(4, substr_count($audit, "\r\nset-cookie: "));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame('Queued', $native->reason);
         $this->assertSame([
             ['Server', 'EasySwoole'], ['set-cookie', $values], ['123', ['0', '']],
@@ -361,12 +460,13 @@ class HttpResponseTest extends TestCase
         $response->enableChunk();
         $native->fail = 'write';
         $this->assertFalse($response->write('first'));
+        $this->assertFalse($response->reset());
         $this->assertNull($response->detach());
         $this->assertFalse($response->setCookie('late'));
         $native->fail = '';
         $response->enableChunk();
         $this->assertTrue($response->write('second'));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['status', 'header', 'write', 'write', 'end'], $native->calls);
     }
 
@@ -376,7 +476,7 @@ class HttpResponseTest extends TestCase
         $response->withStatus('0204')->write('ignored');
         $this->assertSame(204, $response->getStatusCode());
         $this->assertSame('No Content', $response->getReasonPhrase());
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(204, $native->statusCode);
         $this->assertSame('No Content', $native->reason);
         $this->assertSame([null], $native->endedContents);
@@ -391,7 +491,7 @@ class HttpResponseTest extends TestCase
                 if ($mode === 'file') {
                     $response->sendFile(__FILE__);
                 } elseif ($mode === 'buffer') {
-                    $body = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+                    $body = $this->createMock(StreamInterface::class);
                     $body->expects($this->never())->method('__toString');
                     $response->withBody($body);
                 } else {
@@ -400,7 +500,7 @@ class HttpResponseTest extends TestCase
                     $this->assertOutputConflict(fn () => $response->write('0'));
                     $this->assertSame([], $native->calls);
                 }
-                $this->assertTrue($response->__response());
+                $this->assertTrue($response->send());
                 $this->assertSame(['status', 'header', 'header', 'end'], $native->calls);
                 $this->assertSame([null], $native->endedContents);
             }
@@ -410,26 +510,27 @@ class HttpResponseTest extends TestCase
     public function testPreparationFailureConsumesSubmissionBeforeHeaders(): void
     {
         $response = new Response($native = new FakeSwooleResponse());
-        $body = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+        $body = $this->createMock(StreamInterface::class);
         $body->method('__toString')->willThrowException(new \RuntimeException('body'));
         $response->withBody($body);
         try {
-            $response->__response();
+            $response->send();
             $this->fail('Should fail to prepare body');
         } catch (\RuntimeException $error) {
             $this->assertSame('body', $error->getMessage());
         }
-        $this->assertFalse($response->__response());
+        $this->assertFalse($response->reset());
+        $this->assertFalse($response->send());
         $this->assertSame([], $native->calls);
     }
 
     public function testNoNativeDoesNotConsumeSubmissionOrReadBody(): void
     {
         $response = new Response();
-        $body = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+        $body = $this->createMock(StreamInterface::class);
         $body->expects($this->never())->method('__toString');
         $response->withBody($body);
-        $this->assertOutputConflict(fn () => $response->__response());
+        $this->assertOutputConflict(fn () => $response->send());
         $this->assertOutputConflict(fn () => $response->detach());
         $this->assertSame(Response::STATUS_NOT_END, $response->isEndResponse());
     }
@@ -456,7 +557,7 @@ class HttpResponseTest extends TestCase
         $response->end();
         $this->assertNull($response->detach());
         $this->assertOutputConflict(fn () => $response->withBody(new Stream('changed')));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['original'], $native->endedContents);
     }
 
@@ -478,7 +579,7 @@ class HttpResponseTest extends TestCase
             $this->assertSame(Response::STATUS_NOT_END, $response->isEndResponse());
         }
         $response->withBody(new \EasySwoole\Http\Message\StringStream('final'));
-        $this->assertTrue($response->__response());
+        $this->assertTrue($response->send());
         $this->assertSame(['final'], $native->endedContents);
     }
 
@@ -499,7 +600,8 @@ class HttpResponseTest extends TestCase
             $this->assertSame('header', $error->getMessage());
         }
         $this->assertSame(Response::STATUS_REAL_END, $response->isEndResponse());
-        $this->assertFalse($response->__response());
+        $this->assertFalse($response->reset());
+        $this->assertFalse($response->send());
         $this->assertSame(['status'], $native->calls);
     }
 

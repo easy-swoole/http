@@ -90,7 +90,7 @@ $server->on('request', static function ($incoming, $outgoing) use ($dispatcher):
     $response = new Response($outgoing);
 
     $dispatcher->dispatch($request, $response);
-    if (!$response->__response()) {
+    if (!$response->send()) {
         error_log('HTTP response commit failed');
     }
 });
@@ -132,7 +132,7 @@ flowchart TD
     D --> F["调用 Order 的 detail()"]
     E --> F
     F --> G["writeJson() 写入状态码、响应头和正文"]
-    G --> H["入口调用 __response()，由 Swoole 发送"]
+    G --> H["入口调用 send()，由 Swoole 发送"]
 ```
 
 答案仍是 **42**。订单号来自路径。查询串即使也传了 `id`，两者也不会互相覆盖。
@@ -175,14 +175,14 @@ $server->on('request', static function ($incoming, $outgoing): void {
 
     $response->withHeader('Content-Type', 'text/plain; charset=utf-8');
     $response->write("You requested " . $request->getUri()->getPath() . "\n");
-    $response->__response();
+    $response->send();
 });
 $server->start();
 ```
 
 保存为 `minimal.php`，运行 `php minimal.php`。访问 `http://127.0.0.1:9502/hello` 会看到 `You requested /hello`。
 
-两个例子里，**每个请求都创建独立的 Request 和 Response，由服务入口统一提交响应**。普通 `write()` 先把内容写入缓冲。业务处理完成后，入口调用一次 `__response()` 提交，不要再对原生响应调用 `end()`。
+两个例子里，**每个请求都创建独立的 Request 和 Response，由服务入口统一提交响应**。普通 `write()` 先把内容写入缓冲。业务处理完成后，入口调用一次 `send()` 提交，不要再对原生响应调用 `end()`。
 
 ## 路由与优先级
 
@@ -460,8 +460,12 @@ $server->on('workerStart', static function (Server $server, int $workerId) use (
 | 输出文本 | `$response->withHeader('Content-Type', 'text/plain')->write('OK')` |
 | 分块发送 | 先设置响应头，调用 `$response->enableChunk()`，再多次调用 `$response->write($chunk)` |
 | 下载文件 | `$response->sendFile($absolutePath)`，由入口提交时发送 |
+| 放弃待提交的响应 | `$response->reset()` 成功后可重新设置状态、响应头和正文 |
+| 提交响应 | 由服务入口调用一次 `$response->send()`，返回值只反映这次提交 |
 
-普通缓冲、分块和文件下载三选一。分块模式下，第一次非空写入就会发出响应头。`$response->end()` 只标记业务结束，退出当前方法要用 `return`。提交失败时记录错误，不重复发送。
+普通缓冲、分块和文件下载三选一。分块模式下，第一次非空写入就会发出响应头。`$response->end()` 只标记业务结束，退出当前方法要用 `return`。`send()` 成功返回 `true`，重复提交、移交后提交或原生调用返回失败时返回 `false`。提交失败时记录错误，不重复发送。
+
+如果要放弃已选的下载文件，先检查 `$response->reset()` 的返回值。成功后恢复 `200 OK` 和默认 `Server: EasySwoole`，原来的正文、文件选择和所有业务响应头（含 Cookie）都会清除。调用 `end()`、分块已开始、已提交或已移交后，重置返回 `false`，原响应保持不变。
 
 路由和控制器抛出的异常默认向外传递。需要统一处理时，在 `DispatcherConfig` 上用 `setHttpExceptionHandler()` 注册接收 `($throwable, $request, $response)` 的回调。初始化失败由服务入口处理。
 

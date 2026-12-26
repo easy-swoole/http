@@ -20,6 +20,15 @@ class Message implements MessageInterface
         }
     }
 
+    /** 清空消息数据，只解除对正文流的引用。 */
+    protected function resetMessage(): void
+    {
+        $this->headers = [];
+        $this->headerNames = [];
+        $this->body = null;
+        $this->protocolVersion = '1.1';
+    }
+
     public function getProtocolVersion()
     {
         return $this->protocolVersion;
